@@ -49,8 +49,10 @@ or interrupts playback.
 How the screening behaves:
 
 - **It only ever tightens.** The automatic checks can raise a rating (a hold) but never lower
-  one. Loosening a rating, such as letting a title onto the kids' profile, only happens when a
-  person decides: a button in Telegram, or an edit in Plex.
+  one, and a hold always writes a rating outside `KID_RATINGS`. Loosening a rating, such as
+  letting a title onto the kids' profile, only happens when a person decides: a button in
+  Telegram, or an edit in Plex. If no rating of the title's system would hide it (a very wide
+  `KID_RATINGS`), nothing is changed and you get a message; health lists it until you set it.
 - **Your decisions win.** A locked Content Rating (set in Plex's Edit screen, or through the
   bot) is never touched or re-checked. A locked show rating covers its episodes. That lock is
   the allow-list.
@@ -90,10 +92,12 @@ a decision.</td>
   could work for a 5 year old?", "let the kids see The Iron Giant", "keep Over the Garden
   Wall off the kids' profile". A Claude model (Sonnet by default) looks things up in your
   library, gives its reasoning, and sends each proposed change as its own message with
-  **Apply** / **Skip**. Applying sets and locks the rating (for a show, its episodes too), so
+  **Apply** / **Skip**. Applying sets and locks the rating (for a show, its episodes too,
+  except episodes with their own locked rating), so
   this is how you grow the kids' library deliberately, not only how you clean up mistakes. The
-  chat's lookups are read-only, and nothing changes until you tap Apply. Chat has its own
-  daily budget.
+  chat's lookups are read-only, and nothing changes until you tap Apply. If the title's rating
+  changed after the proposal, or it's a week old, Apply changes nothing and asks you to look
+  again. Chat has its own daily budget.
 - **Decide on holds.** *Allow original* restores the rating and locks it so it won't be held
   again; *Keep held* records your decision.
 - `/status`: health, holds waiting for a decision, today's API spend.
@@ -307,6 +311,7 @@ spend limit there too.
 - Movies and shows get the label `ratingguard-held`; a held show also takes its kid-rated
   episodes with it.
 - *Allow original* restores the original rating and keeps it locked, so it won't be held again.
+  Items whose rating someone changed after the hold are left as they are.
 - Titles a parent allows onto kid profiles through chat get the label `ratingguard-allowed`.
 
 ## What ratingguard stores

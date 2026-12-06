@@ -65,8 +65,10 @@ SWEEP_HOURS = float(os.environ.get('SWEEP_HOURS', '6'))
 RETRY_MINUTES = int(os.environ.get('LLM_RETRY_MINUTES', '30'))
 G1_MIN_CONFIDENCE = float(os.environ.get('GATE1_MIN_CONFIDENCE', '0.6'))
 BACKFILL_BUDGET = float(os.environ.get('BACKFILL_BUDGET_USD', '4.00'))
+EPISODE_BATCH = 25            # episodes per LLM review; every one is in the prompt
 STREAM_GRACE = 300            # event stream down this long = unhealthy
 LABEL = 'ratingguard-held'
+PROPOSAL_TTL = 7 * 86400   # an untapped chat proposal older than this asks for a fresh look
 ALLOWED_LABEL = 'ratingguard-allowed'   # added when a parent allows a title onto kid profiles
 PLEX_TOKEN_HELP = ('Plex token rejected (401): get a new one with '
                    '`docker compose run --rm ratingguard plex-login` and update PLEX_TOKEN')
@@ -97,10 +99,44 @@ def kid_visible(rating):
     return bool(rating) and rating.strip().upper() in KID_RATINGS
 
 
-def floor_rating(it):
-    """The least strict rating that is still outside the kid set, for when a hold has
-    nothing better to go on."""
-    return 'PG' if it['type'] == 'movie' else 'TV-PG'
+def same_rating(a, b):
+    return (a or '').strip().upper() == (b or '').strip().upper()
+
+
+def tightens(it, target):
+    """Writing `target` on `it` (as Plex has it now) hides it from kid profiles and raises its
+    rating: a rating of its own system, outside KID_RATINGS, older than the current one."""
+    t = (target or '').strip().upper()
+    cur = ratings.age(it.get('contentRating'))
+    return (t in ratings.ladder(it['type']) and not kid_visible(t)
+            and cur is not None and ratings.AGES[t] > cur)
+
+
+def safe_target(it, candidates, prior=None, walk=True):
+    """The one check for every hold target (rules, model checks, Hold now). The strictest of
+    the candidates and the prior rating is the wish, so a hold never undoes a stricter rating
+    seen before. If that wish doesn't tighten (see tightens), walk=True goes up the item's
+    ladder from PG / TV-PG (the Y7 tiers are labelled for children) to the first rating at
+    least as strict that does. None = nothing fits: write nothing, the caller records a finding."""
+    known = [c.strip().upper() for c in list(candidates) + [prior] if ratings.age(c) is not None]
+    need = -1
+    if known:
+        best = max(known, key=ratings.age)
+        if tightens(it, best):
+            return best
+        need = ratings.age(best)
+    if not walk:
+        return None
+    lad = ratings.ladder(it['type'])
+    for r in lad[lad.index('PG' if it['type'] == 'movie' else 'TV-PG'):]:
+        if ratings.AGES[r] >= need and tightens(it, r):
+            return r
+    return None
+
+
+def unscreened(old, rating):
+    """True if this item's last review didn't finish at its current rating."""
+    return old is None or old['coverage'] is None or old['screened'] != rating
 
 
 # ---------------------------------------------------------------- the guard
@@ -182,8 +218,9 @@ class Guard:
             for type_no in ((1,) if kind == 'movie' else (2, 4)):
                 for it in self.plex.all_items(sec, type_no):
                     old = self.store.item(it['ratingKey'])
+                    rating = it.get('contentRating') or None
                     if (old is None or (it.get('updatedAt') or 0) > (old['updated_at'] or 0)
-                            or (it.get('contentRating') or None) != old['rating']):
+                            or rating != old['rating'] or unscreened(old, rating)):
                         self.enqueue(it['ratingKey'], delay=0 if first else 5)
                         n += 1
         log.info('sweep queued %d item(s)', n)
@@ -268,35 +305,46 @@ class Guard:
             locked = is_locked(it)
             if locked:
                 self.store.save_item(it, rating, True)
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
+                self.store.resolve_findings(rk)   # a person decided
                 continue
             ev = self.evidence(it, show_of(it) if it['type'] == 'episode' else None)
             problems = self.rules(it, rating, old, ev)
             retry = self.store.one('select 1 from pending where rk=?', rk) is not None
-            changed = old is None or old['rating'] != rating
+            # Owed before the baseline moves: save_item leaves screened/coverage alone, so an
+            # exception from here on leaves the item unscreened and the retry still reviews it.
+            owed = unscreened(old, rating) or retry
             self.store.save_item(it, rating, False)
+            if not kid_visible(rating):
+                self.store.resolve_findings(rk)
             if problems:
-                target = ev['strictest'] or floor_rating(it)
+                # The prior rating counts too: a TV-14 show that Plex flips to TV-Y, with Sonarr
+                # saying TV-G, goes back to TV-14, not to a TV-G that kids can still see.
+                prior = None if old is None else old['screened'] if old['rating'] == rating else old['rating']
+                target = safe_target(it, [ev['strictest']], prior=prior)
                 key = (('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), target)
                        if it['type'] == 'episode' else ('title', rk))
                 g = rule_groups.setdefault(key, (target, [], []))
                 g[1].append(it)
                 g[2].extend(x for x in problems if x not in g[2])
-                self.store.drop_pending(rk)
                 continue
-            if not (changed or retry):
+            if not owed:
                 continue
             a = ratings.age(rating)
             if a is None or a >= 17:
                 # Unknown ratings aren't shown to kid profiles; TV-MA/R can't be too loose.
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
                 continue
             if ev.get('show_locked'):
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
                 continue          # approved show: no LLM check for its episodes
             if it['type'] == 'episode':
                 if self.backfilling:
-                    continue      # first pass: episodes get the rules only; their show gets the LLM
+                    # First pass: episodes get the rules only; their show gets the LLM with a
+                    # sample of episodes. Recorded as 'sample', not 'full', so it stays visible
+                    # as partial coverage; a later rating change gets a full review.
+                    self.done([it], 'sample')
+                    continue
                 key = ('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), rating)
             else:
                 key = ('title', rk)
@@ -304,10 +352,13 @@ class Guard:
 
         for target, items, problems in rule_groups.values():
             self.hold(items, target, '; '.join(problems), 'rules')
+            self.done(items, 'rules')
 
         for key, members in llm_groups.items():
             show = show_of(members[0][0]) if key[0] == 'ep' else None
-            self.llm_check(members, show)
+            # Bounded batches: a verdict only ever covers episodes the model was shown.
+            for i in range(0, len(members), EPISODE_BATCH):
+                self.llm_check(members[i:i + EPISODE_BATCH], show)
 
     # ---- evidence + rules
 
@@ -333,8 +384,10 @@ class Guard:
 
     def rules(self, it, rating, old, ev):
         p = []
-        if old is not None and old['rating'] and ratings.looser(rating, old['rating']):
-            p.append(f"rating loosened from {old['rating']} to {rating}")
+        # If an interrupted run already advanced the baseline, compare with what was screened.
+        prev = None if old is None else old['screened'] if old['rating'] == rating else old['rating']
+        if prev and ratings.looser(rating, prev):
+            p.append(f"rating loosened from {prev} to {rating}")
         if ratings.looser(rating, ev['arr']):
             p.append(f"{ev['arr_name'].capitalize()} says {ev['arr']}")
         if ratings.looser(rating, ev['upstream']):
@@ -358,13 +411,16 @@ class Guard:
                     'show': {**meta(show or {}), 'show_rating': ev['show_rating']},
                     'episodes': [{'episode': f"S{int(m.get('parentIndex') or 0):02d}E{int(m.get('index') or 0):02d}",
                                   'title': m.get('title'), 'summary': (m.get('summary') or '')[:600]}
-                                 for m, _ in members[:25]],
+                                 for m, _ in members],   # process() caps this at EPISODE_BATCH
                     'plex_rating': rating, 'ratings_by_source': srcs}
         sub = {'kind': it['type'], **meta(it), 'plex_rating': rating, 'ratings_by_source': srcs}
         if it['type'] == 'show':
-            eps = self.plex.children(it['ratingKey'])[:15]
+            # Evidence for the show's own rating only: the verdict never clears these episodes
+            # (they are reviewed on their own, or marked 'sample' during the first pass).
+            eps = self.plex.children(it['ratingKey'])
             sub['sample_episodes'] = [{'title': e.get('title'), 'summary': (e.get('summary') or '')[:300]}
-                                      for e in eps]
+                                      for e in eps[:15]]
+            sub['episodes_in_show'] = len(eps)
         return sub
 
     def llm_check(self, members, show):
@@ -375,16 +431,17 @@ class Guard:
         try:
             v1 = self.checker.light(sub)
             exp = v1.get('expected_rating')
-            if (not v1.get('plausible') and ratings.looser(rating, exp)
+            # Held at the model's rating only if that hides it; otherwise (e.g. it expects a
+            # rating that is in KID_RATINGS) a kid-visible title goes on to the deep check.
+            tgt = safe_target(items[0], [exp], walk=False)
+            if (not v1.get('plausible') and tgt
                     and float(v1.get('confidence') or 0) >= G1_MIN_CONFIDENCE):
-                self.hold(items, exp, f"Quick check: {v1.get('reason')} (expects {exp})", 'light')
+                self.hold(items, tgt, f"Quick check: {v1.get('reason')} (expects {exp})", 'light')
                 return self.done(items)
             if kid_visible(rating):
                 v2 = self.checker.deep(sub)
                 if v2['verdict'] == 'hold':
-                    tgt = v2.get('suitable_rating')
-                    if not ratings.looser(rating, tgt) or kid_visible(tgt):
-                        tgt = floor_rating(items[0])
+                    tgt = safe_target(items[0], [v2.get('suitable_rating')])
                     self.hold(items, tgt, f"Deep review: {v2.get('reason')}", 'deep')
                 else:
                     audit(action='allow', gate='deep', title=name, rating=rating,
@@ -395,9 +452,10 @@ class Guard:
             for i in items:
                 self.store.add_pending(i['ratingKey'], str(e)[:300], RETRY_MINUTES * 60)
 
-    def done(self, items):
+    def done(self, items, coverage='full'):
         for i in items:
             self.store.drop_pending(i['ratingKey'])
+            self.store.mark_screened(i['ratingKey'], i.get('contentRating') or None, coverage)
 
     # ---- holds
 
@@ -409,21 +467,23 @@ class Guard:
                   rating=items[0].get('contentRating'), target=target, reason=reason,
                   items=[i['ratingKey'] for i in items])
             return
+        if target is None:
+            return self.finding(items, reason, gate)
         if not REPORT_ONLY:
             # Skip anything a hold earlier in this batch (e.g. its show's) already locked.
             fresh = [self.plex.item(i['ratingKey']) for i in items]
             items = [f for f in fresh if f and not is_locked(f)]
-            if not items:
-                return
+        # Each item on its own (current) rating: the target must still hide it and tighten it.
+        items = [i for i in items if safe_target(i, [target], walk=False)]
+        if not items:
+            return
         first = items[0]
-        title = (f"{first.get('grandparentTitle')} season {first.get('parentIndex')} "
-                 f"({len(items)} episode{'s' if len(items) != 1 else ''})"
-                 if first['type'] == 'episode' else display_title(first))
+        title = self.hold_title(items)
         extra = []
         if first['type'] == 'show':
             # A held show takes its kid-rated episodes with it (they can surface in "recently added").
             extra = [e for e in self.plex.children(first['ratingKey'])
-                     if not is_locked(e) and ratings.looser(e.get('contentRating'), target)]
+                     if not is_locked(e) and safe_target(e, [target], walk=False)]
         originals = {i['ratingKey']: i.get('contentRating') for i in items + extra}
         state = 'would-hold' if REPORT_ONLY else 'held'
         if REPORT_ONLY and self.already_reported(originals, target):
@@ -433,6 +493,8 @@ class Guard:
         if not REPORT_ONLY:
             for i in items + extra:
                 full = self.plex.item(i['ratingKey']) or i
+                if is_locked(full) or not safe_target(full, [target], walk=False):
+                    continue          # changed since it was read
                 self.plex.set_rating(full, target, add_label=LABEL)
                 self.store.save_item(full, target, True)
         audit(action=state, hold=hid, gate=gate, title=title, rating=first.get('contentRating'),
@@ -445,6 +507,28 @@ class Guard:
                     f'Plex had it as {was}; I changed it to {target} and locked it.\nWhy: {reason}')
             self.notify(text, [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{hid}'},
                                 {'text': '✋ Keep held', 'callback_data': f'keep:{hid}'}]], hid=hid)
+
+    def hold_title(self, items):
+        first = items[0]
+        return (f"{first.get('grandparentTitle')} season {first.get('parentIndex')} "
+                f"({len(items)} episode{'s' if len(items) != 1 else ''})"
+                if first['type'] == 'episode' else display_title(first))
+
+    def finding(self, items, reason, gate):
+        """Too loose, kid-visible, and no rating of its system both raises it and is outside
+        KID_RATINGS: write nothing, ask a parent. Shown in health until the item is locked or
+        no longer kid-visible."""
+        originals = {i['ratingKey']: i.get('contentRating') for i in items}
+        if self.already_reported(originals, None, state='no-target'):
+            return
+        title, was = self.hold_title(items), items[0].get('contentRating')
+        hid = self.store.add_hold(title, gate, reason, None, originals, 'no-target')
+        audit(action='no-target', hold=hid, gate=gate, title=title, rating=was, reason=reason,
+              items=list(originals))
+        self.notify(f'⚠️ Needs you: {title}\nRated {was}, which kid profiles show.\nWhy: {reason}\n\n'
+                    f'No rating stricter than {was} is outside KID_RATINGS '
+                    f"({', '.join(sorted(KID_RATINGS))}), so nothing was changed. Set and lock its "
+                    'rating in Plex, or narrow KID_RATINGS.', hid=hid)
 
     def would_hold_message(self, h):
         was = next(iter(json.loads(h['originals']).values()), None)
@@ -478,39 +562,67 @@ class Guard:
             self.tg.send(chat_id, f'{failed} of them failed to send (Telegram network error). '
                                   'Send /review again for the rest.')
 
-    def proposal_message(self, p):
+    def proposal_message(self, p, it=None):
         was = p['old_rating'] or 'no rating'
         kid = ('kid profiles would see it' if kid_visible(p['new_rating'])
                else 'kid profiles would not see it')
+        eps = ''
+        if it and it['type'] == 'show':
+            change, locked = self.proposal_episodes(it, p['new_rating'])
+            eps = f"\nEpisodes: {len(change)} would change too" + (
+                f", {len(locked)} with their own locked rating are left as they are" if locked else '')
         text = (f"✏️ Change {p['title']}: {was} → {p['new_rating']} (locked)\n"
-                f"{p['note']}\nIf applied, {kid}.")
+                f"{p['note']}\nIf applied, {kid}.{eps}")
         return text, [[{'text': '✅ Apply', 'callback_data': f"apply:{p['id']}"},
                        {'text': '✖ Skip', 'callback_data': f"skip:{p['id']}"}]]
 
-    def apply_proposal(self, p):
-        """Set and lock the rating; for a show, also episodes that would otherwise disagree."""
-        it = self.plex.item(p['rk'])
+    @staticmethod
+    def loosens(new, current):
+        return ratings.looser(new, current) or ratings.age(current) is None
+
+    def proposal_episodes(self, show, new):
+        """Episodes a show-wide change would also set (those that would otherwise disagree), and
+        the ones left alone because they carry their own lock (a separate decision)."""
+        loosen = self.loosens(new, show.get('contentRating'))
+        change, locked = [], []
+        for e in self.plex.children(show['ratingKey']):
+            er = e.get('contentRating')
+            if (ratings.age(er) is None or ratings.age(er) > ratings.age(new)) if loosen \
+                    else ratings.looser(er, new):
+                (locked if is_locked(e) else change).append(e)
+        return change, locked
+
+    def proposal_changed(self, p, it):
+        """Why Plex no longer matches what the parent was shown, or None."""
         if not it:
-            return 0
+            return 'it is no longer in Plex'
+        if not same_rating(it.get('contentRating'), p['old_rating']):
+            return f"its rating is now {it.get('contentRating') or 'none'}"
+        if is_locked(it) and p['old_locked'] == 0:
+            return 'someone has locked its rating since'
+        return None
+
+    def apply_proposal(self, p):
+        """Set and lock the rating; for a show, also episodes that would otherwise disagree,
+        except separately locked ones. Returns (items changed, locked episodes skipped, why not):
+        nothing is written when Plex no longer matches the proposal."""
+        it = self.plex.item(p['rk'])
+        why = self.proposal_changed(p, it)
+        if why:
+            return 0, 0, why
         new = p['new_rating']
-        loosen = ratings.looser(new, it.get('contentRating')) or ratings.age(it.get('contentRating')) is None
-        label = ALLOWED_LABEL if loosen and kid_visible(new) else None
+        label = ALLOWED_LABEL if self.loosens(new, it.get('contentRating')) and kid_visible(new) else None
+        change, locked = self.proposal_episodes(it, new) if it['type'] == 'show' else ([], [])
         self.plex.set_rating(it, new, add_label=label)
         self.store.save_item(it, new, True)
-        n = 1
-        if it['type'] == 'show':
-            for e in self.plex.children(it['ratingKey']):
-                er = e.get('contentRating')
-                if (ratings.age(er) is None or ratings.age(er) > ratings.age(new)) if loosen \
-                        else ratings.looser(er, new):
-                    self.plex.set_rating(e, new)
-                    self.store.save_item(e, new, True)
-                    n += 1
-        return n
+        for e in change:
+            self.plex.set_rating(e, new)
+            self.store.save_item(e, new, True)
+        return 1 + len(change), len(locked), None
 
-    def already_reported(self, originals, target):
+    def already_reported(self, originals, target, state='would-hold'):
         seen = set()
-        for h in self.store.q("select originals from holds where state='would-hold' and target=?", target):
+        for h in self.store.q('select originals from holds where state=? and target is ?', state, target):
             for rk, orig in json.loads(h['originals']).items():
                 seen.add((rk, orig))
         return all((rk, orig) in seen for rk, orig in originals.items())
@@ -543,6 +655,9 @@ class Guard:
                 log.info('answerCallbackQuery: %s', e)
         if not who:
             return answer('Not allowed.')
+        # Buttons only count in an allowlisted user's private chat with the bot (ids are equal).
+        if ((cq.get('message') or {}).get('chat') or {}).get('id') not in USERS:
+            return answer('Not allowed here.')
         kind, _, hid = (cq.get('data') or '').partition(':')
         if kind in ('apply', 'skip'):
             return self.on_proposal(cq, who, kind, hid, answer)
@@ -556,11 +671,17 @@ class Guard:
             if h['state'] != 'would-hold':
                 return answer(f"Already {h['state']}.")
             answer('Working on it…')   # a big show can take a while; the message updates when done
-            n = 0
-            for rk in json.loads(h['originals']):
+            n, stale, unsafe = 0, 0, 0
+            for rk, orig in json.loads(h['originals']).items():
                 it = self.plex.item(rk)
                 if not it or is_locked(it):
                     continue          # someone already decided this one
+                if not same_rating(it.get('contentRating'), orig):
+                    stale += 1        # not what the parent was shown
+                    continue
+                if kind == 'hold' and not safe_target(it, [h['target']], walk=False):
+                    unsafe += 1       # e.g. KID_RATINGS changed: the target would not hide it
+                    continue
                 if kind == 'ok':
                     self.plex.set_rating(it, it.get('contentRating') or '')
                     self.store.save_item(it, it.get('contentRating'), True)
@@ -568,20 +689,27 @@ class Guard:
                     self.plex.set_rating(it, h['target'], add_label=LABEL)
                     self.store.save_item(it, h['target'], True)
                 n += 1
+            skipped = ''.join([
+                f'\n{stale} item(s) left alone: their rating changed since this was sent '
+                '(/review shows them again if still visible).' if stale else '',
+                f"\n{unsafe} item(s) left alone: {h['target']} would not hide them now; "
+                'set their rating in Plex.' if unsafe else ''])
             if kind == 'ok':
                 self.store.set_hold(h['id'], state='allowed', decided_by=who)
-                audit(action='allow-as-is', hold=h['id'], by=who, title=h['title'], items=n)
+                audit(action='allow-as-is', hold=h['id'], by=who, title=h['title'], items=n, stale=stale)
                 self.tg.edit(msg['chat']['id'], msg['message_id'],
                              base + f'\n\n✅ Allowed as is by {who}, {when}: rating locked on {n} '
-                             'item(s). ratingguard will leave it alone, including new episodes of a show.')
+                             'item(s). ratingguard will leave it alone, including new episodes of a show.'
+                             + skipped)
                 return answer('Allowed.')
             self.store.set_hold(h['id'], state='held', decided_by=who,
                                 chat_id=msg['chat']['id'], message_id=msg['message_id'])
-            audit(action='hold-now', hold=h['id'], by=who, title=h['title'], items=n)
+            audit(action='hold-now', hold=h['id'], by=who, title=h['title'], items=n,
+                  stale=stale, unsafe=unsafe)
             was = next(iter(json.loads(h['originals']).values()), None)
             self.tg.edit(msg['chat']['id'], msg['message_id'],
                          base + f"\n\n🛑 Held by {who}, {when}: changed to {h['target']} and locked "
-                         f'on {n} item(s).',
+                         f'on {n} item(s).' + skipped,
                          [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{h["id"]}'}]])
             return answer('Held.')
         if h['state'] != 'held':
@@ -592,15 +720,23 @@ class Guard:
             self.tg.edit(msg['chat']['id'], msg['message_id'], base + f'\n\n✋ Kept held by {who}, {when}.')
             return answer('Kept.')
         if kind == 'allow':
+            n, skipped = 0, 0
             for rk, orig in json.loads(h['originals']).items():
                 it = self.plex.item(rk)
-                if it:
-                    self.plex.set_rating(it, orig or '', remove_label=LABEL)   # stays locked
-                    self.store.save_item(it, orig, True)
+                if not it:
+                    continue
+                if not same_rating(it.get('contentRating'), h['target']):
+                    skipped += 1      # no longer our hold: a later decision stands
+                    continue
+                self.plex.set_rating(it, orig or '', remove_label=LABEL)   # stays locked
+                self.store.save_item(it, orig, True)
+                n += 1
             self.store.set_hold(h['id'], state='allowed', decided_by=who)
-            audit(action='allow-original', hold=h['id'], by=who, title=h['title'])
+            audit(action='allow-original', hold=h['id'], by=who, title=h['title'], items=n, skipped=skipped)
             self.tg.edit(msg['chat']['id'], msg['message_id'],
-                         base + f'\n\n↩️ Original rating restored (and locked) by {who}, {when}.')
+                         base + f'\n\n↩️ Original rating restored (and locked) by {who}, {when}'
+                         + (f' on {n} item(s); {skipped} left alone because their rating was '
+                            f"changed after the hold." if skipped else '.'))
             return answer('Restored.')
         return answer('?')
 
@@ -611,20 +747,37 @@ class Guard:
         if p['state'] != 'proposed':
             return answer(f"Already {p['state']}.")
         msg = cq.get('message') or {}
+        if p['message_id'] and (msg.get('chat', {}).get('id'), msg.get('message_id')) != \
+                (p['chat_id'], p['message_id']):
+            return answer('This button belongs to another message.')
         base = msg.get('text', '')
         when = datetime.datetime.now().strftime('%a %H:%M')
+        if kind == 'apply' and time.time() - (p['ts'] or 0) > PROPOSAL_TTL:
+            self.store.set_proposal(p['id'], state='expired')
+            self.tg.edit(msg['chat']['id'], msg['message_id'],
+                         base + '\n\n⌛ Expired, nothing changed. Ask again for a fresh look.')
+            return answer('Expired.')
         if kind == 'skip':
             self.store.set_proposal(p['id'], state='skipped', decided_by=who)
             self.tg.edit(msg['chat']['id'], msg['message_id'], base + f'\n\n✖ Skipped by {who}, {when}.')
             return answer('Skipped.')
         answer('Working on it…')
-        n = self.apply_proposal(p)
+        n, kept, why = self.apply_proposal(p)
+        if why:
+            self.store.set_proposal(p['id'], state='stale', decided_by=who)
+            audit(action='chat-stale', proposal=p['id'], by=who, title=p['title'], why=why)
+            self.tg.edit(msg['chat']['id'], msg['message_id'],
+                         base + f'\n\n⚠️ Not applied: {why}, so this is no longer the change you '
+                         'were shown. Ask again for a fresh look.')
+            return
         self.store.set_proposal(p['id'], state='applied', decided_by=who)
         audit(action='chat-apply', proposal=p['id'], by=who, title=p['title'],
-              rating=p['old_rating'], target=p['new_rating'], items=n)
+              rating=p['old_rating'], target=p['new_rating'], items=n, locked_kept=kept)
         self.tg.edit(msg['chat']['id'], msg['message_id'],
                      base + f"\n\n✅ Applied by {who}, {when}: {p['new_rating']}, locked"
-                     + (f' ({n} items incl. episodes).' if n > 1 else '.'))
+                     + (f' ({n} items incl. episodes)' if n > 1 else '')
+                     + (f'; {kept} episode(s) with their own locked rating left as they were.'
+                        if kept else '.'))
 
     def status_text(self):
         n, oldest, err = self.store.pending_stats()
@@ -636,7 +789,9 @@ class Guard:
                  f"Items tracked: {self.store.count_items()}",
                  f"Holds waiting for you: {len(held)}",
                  f"Report-only findings: {len(would)} (/review)",
+                 f"Need a rating set by hand: {len(self.store.findings())}",
                  f"LLM retries pending: {n}",
+                 f"Episodes covered only by their show's sample: {self.store.coverage_counts().get('sample', 0)}",
                  f"API spend today: ${self.checker.ledger.spent_today():.3f} "
                  f"(checks budget ${llm.DAILY_BUDGET:.2f}, chat ${self.checker.ledger.chat_spent:.3f} "
                  f"of ${llm.CHAT_BUDGET:.2f})"]
@@ -716,6 +871,10 @@ class Guard:
         n, oldest, err = self.store.pending_stats()
         if n and oldest and now - oldest > 3600:
             problems.append(f'LLM checks failing for {n} item(s): {err}')
+        found = self.store.findings()
+        if found:
+            problems.append(f"{len(found)} kid-visible title(s) need a rating set by hand (no rating "
+                            f"outside KID_RATINGS fits): {', '.join(h['title'] for h in found[:5])}")
         return {'ok': not problems, 'problems': problems}
 
     def write_health(self):
