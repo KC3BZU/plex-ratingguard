@@ -11,6 +11,9 @@ AGES = {
     # US film
     'G': 0, 'PG': 8, 'PG-13': 13, 'R': 17, 'NC-17': 18,
 }
+# Each rating system least to most strict; a hold writes a rating from the item's own system.
+FILM = ['G', 'PG', 'PG-13', 'R', 'NC-17']
+TV = ['TV-Y', 'TV-G', 'TV-Y7', 'TV-Y7-FV', 'TV-PG', 'TV-14', 'TV-MA']
 UNKNOWN = {'', 'NR', 'NOT RATED', 'UNRATED', 'APPROVED', 'PASSED', 'NONE'}
 
 
@@ -50,3 +53,8 @@ def looser(new, old):
     """True when `new` lets in younger viewers than `old` (both known)."""
     an, ao = age(new), age(old)
     return an is not None and ao is not None and an < ao
+
+
+def ladder(kind):
+    """The rating system a movie, show or episode is rated in."""
+    return FILM if kind == 'movie' else TV
