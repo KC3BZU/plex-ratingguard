@@ -36,3 +36,4 @@ services:
 
 volumes:
   ratingguard-data:
+    name: ratingguard-data

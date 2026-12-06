@@ -1,11 +1,20 @@
 <p align="center">
-  <img src="assets/ratingguard-logo.png" alt="ratingguard logo: a bush baby in knight's armour with a film-check badge" width="200">
+  <img src="https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/assets/ratingguard-logo.png" alt="ratingguard logo: a bush baby in knight's armour with a film-check badge" width="200">
 </p>
 
 <h1 align="center">ratingguard</h1>
 
 <p align="center"><b>Catches wrong age ratings in Plex before a kid profile shows them,<br>
 and lets you manage what the kids can watch by chatting with a Telegram bot.</b></p>
+
+<p align="center">
+  <a href="https://github.com/KC3BZU/plex-ratingguard/releases"><img src="https://img.shields.io/github/v/release/KC3BZU/plex-ratingguard?style=flat-square&color=94398d" alt="Release"></a>
+  <a href="https://github.com/KC3BZU/plex-ratingguard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/KC3BZU/plex-ratingguard/ci.yml?style=flat-square&label=build" alt="Build"></a>
+  <a href="https://hub.docker.com/r/kc3bzu/plex-ratingguard"><img src="https://img.shields.io/docker/pulls/kc3bzu/plex-ratingguard?style=flat-square&color=94398d&logo=docker&logoColor=white" alt="Docker pulls"></a>
+  <a href="https://github.com/KC3BZU/plex-ratingguard/pkgs/container/plex-ratingguard"><img src="https://img.shields.io/badge/ghcr.io-kc3bzu%2Fplex--ratingguard-94398d?style=flat-square&logo=github" alt="GHCR"></a>
+  <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-555555?style=flat-square" alt="amd64 | arm64">
+  <a href="https://github.com/KC3BZU/plex-ratingguard/blob/main/LICENSE"><img src="https://img.shields.io/github/license/KC3BZU/plex-ratingguard?style=flat-square&color=555555" alt="MIT license"></a>
+</p>
 
 Plex decides what a restricted (kid) profile can see from each title's content rating, and that
 rating comes from metadata that is occasionally just wrong. One bad refresh can turn an adult
@@ -59,9 +68,9 @@ use it.
 
 <table>
 <tr>
-<td width="33%" valign="top"><img src="docs/hold.png" alt="Hold alerts with Allow original and Keep held buttons"></td>
-<td width="33%" valign="top"><img src="docs/chat.png" alt="Asking the bot for kid-friendly movies and approving changes with Apply buttons"></td>
-<td width="33%" valign="top"><img src="docs/status.png" alt="The /status and /review commands"></td>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/docs/hold.png" alt="Hold alerts with Allow original and Keep held buttons"></td>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/docs/chat.png" alt="Asking the bot for kid-friendly movies and approving changes with Apply buttons"></td>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/docs/status.png" alt="The /status and /review commands"></td>
 </tr>
 <tr>
 <td valign="top"><b>Holds.</b> Every hold arrives with the reason and one-tap <i>Allow original</i> /
@@ -74,7 +83,7 @@ a decision.</td>
 </table>
 
 <sub>Mock-ups built from the bot's real message formats, with made-up titles and numbers
-(<a href="docs/make_screenshots.py">docs/make_screenshots.py</a>).</sub>
+(<a href="https://github.com/KC3BZU/plex-ratingguard/blob/main/docs/make_screenshots.py">docs/make_screenshots.py</a>).</sub>
 
 - **Allow-list and block by chatting.** Write in plain language: "which PG or unrated movies
   could work for a 5 year old?", "let the kids see The Iron Giant", "keep Over the Garden
@@ -102,47 +111,160 @@ can't approve, undo or chat from your phone.
   (Plex: Settings > Manage Library Access / Plex Home > the user > Restrictions).
 - An Anthropic API key. Typical cost is cents per day; the first pass over a large library is
   well under a few dollars (`BACKFILL_BUDGET_USD` caps it).
-- Recommended: a Telegram bot (from [@BotFather](https://t.me/BotFather)). Give it the logo
-  from `assets/` with BotFather's `/setuserpic` if you like.
+- Recommended: a Telegram bot (from [@BotFather](https://t.me/BotFather)). Give it the
+  [logo](https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/assets/ratingguard-logo.png)
+  with BotFather's `/setuserpic` if you like. To find your numeric user ID for
+  `TELEGRAM_ALLOWED_USERS`, message [@userinfobot](https://t.me/userinfobot).
 - Optional: Sonarr and/or Radarr.
 - Docker on amd64 or arm64.
 
-## Quick start
+## Images and tags
 
-Images are published for `linux/amd64` and `linux/arm64` on both registries:
-`ghcr.io/kc3bzu/plex-ratingguard` and `docker.io/kc3bzu/plex-ratingguard`. Tags: `latest`
-(newest release), `X.Y.Z` / `X.Y`, and `edge` (the main branch).
+| Registry | Image |
+|---|---|
+| GitHub Container Registry | `ghcr.io/kc3bzu/plex-ratingguard` |
+| Docker Hub | `kc3bzu/plex-ratingguard` |
+
+Both carry the same multi-arch images; pulling a tag picks the right one for your machine.
+
+| Architecture | Available |
+|---|:---:|
+| x86-64 (`linux/amd64`) | ✅ |
+| arm64 (`linux/arm64`, e.g. Raspberry Pi 4/5, Apple silicon, many NAS boxes) | ✅ |
+
+| Tag | Description |
+|---|---|
+| `latest` | Newest release. |
+| `X.Y.Z`, `X.Y` | A specific release, or the newest patch of a minor version. Pin one of these if you'd rather update deliberately. |
+| `edge` | Built from the `main` branch on every commit. May break. |
+
+## Usage
+
+### 1. Get a Plex token
+
+ratingguard signs in as a Plex device of its own, so you can revoke it alone later (Plex >
+Settings > Authorized Devices > "ratingguard"):
 
 ```sh
-mkdir ratingguard && cd ratingguard
-curl -fsSLO https://raw.githubusercontent.com/kc3bzu/plex-ratingguard/main/docker-compose.yaml
-curl -fsSL -o .env https://raw.githubusercontent.com/kc3bzu/plex-ratingguard/main/.env.example
+docker run --rm -it -v ratingguard-data:/data ghcr.io/kc3bzu/plex-ratingguard:latest plex-login
+```
+
+It prints a code to enter at <https://plex.tv/link>, then the token. The `ratingguard-data`
+volume keeps the device's identity; the service below uses the same one. (Using a host folder
+for `/data` instead? Mount that folder here too.)
+
+### 2. Run it
+
+#### docker compose (recommended)
+
+Paste this into a new `compose.yaml`, or as a service in an existing stack, and fill in the
+blanks:
+
+```yaml
+services:
+  ratingguard:
+    image: ghcr.io/kc3bzu/plex-ratingguard:latest   # or kc3bzu/plex-ratingguard:latest
+    container_name: ratingguard
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC                       # budgets roll over at local midnight
+      - PLEX_URL=http://plex:32400       # Plex as this container sees it (see below)
+      - PLEX_TOKEN=                      # from step 1
+      - ANTHROPIC_API_KEY=               # console.anthropic.com
+      - TELEGRAM_BOT_TOKEN=              # optional, from @BotFather
+      - TELEGRAM_ALLOWED_USERS=          # optional, e.g. 123456789:Sam,987654321:Robin
+      - KID_RATINGS=TV-Y,TV-G,G          # what your kid profile shows
+      - REPORT_ONLY=1                    # 1 = report only; set 0 once you trust it
+      # - SONARR_URL=http://sonarr:8989  # optional second opinion on TV ratings
+      # - SONARR_API_KEY=
+      # - RADARR_URL=http://radarr:7878  # optional second opinion on movie ratings
+      # - RADARR_API_KEY=
+    volumes:
+      - ratingguard-data:/data           # state, audit log, health.json
+    read_only: true                      # optional hardening; the app needs none of
+    tmpfs:                               # these privileges
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  ratingguard-data:
+    name: ratingguard-data               # same volume the plex-login command in step 1 used
+```
+
+- **`PLEX_URL`**: `http://plex:32400` works when Plex is another service on the same Compose
+  network. Plex running on the Docker host itself (including `network_mode: host`): use
+  `http://host.docker.internal:32400` and add `extra_hosts: ["host.docker.internal:host-gateway"]`.
+  Elsewhere on your LAN: `http://<plex-ip>:32400`.
+- **Secrets out of the compose file**: put the credentials in an `.env` file and use
+  `env_file: .env` instead, or use `PLEX_TOKEN_FILE=/run/secrets/plex_token` style variables
+  with Docker secrets. See [Configuration](#configuration).
+- **A host folder instead of a named volume** (e.g. `/path/to/ratingguard:/data`): the
+  container runs as UID 10001 by default. Either `chown 10001 /path/to/ratingguard`, or add
+  `user: "1000:1000"` with your own user and group IDs to match the folder's owner.
+
+Prefer files you can diff against updates? The repo has a commented
+[`docker-compose.yaml`](https://github.com/KC3BZU/plex-ratingguard/blob/main/docker-compose.yaml)
+and [`.env.example`](https://github.com/KC3BZU/plex-ratingguard/blob/main/.env.example):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/docker-compose.yaml
+curl -fsSL -o .env https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/.env.example
 chmod 600 .env
 ```
 
-1. Edit `docker-compose.yaml`: set `TZ`, `PLEX_URL` and `KID_RATINGS` to match your setup.
-2. Get a Plex token for ratingguard's own device and put it in `.env` as `PLEX_TOKEN`:
-   ```sh
-   docker compose run --rm ratingguard plex-login
-   ```
-   It prints a code to enter at <https://plex.tv/link>, then the token. The device shows up
-   as "ratingguard" under Plex > Settings > Authorized Devices, where you can revoke it alone.
-3. Fill in `ANTHROPIC_API_KEY` and the Telegram settings (optional, but that's how you
-   approve, undo and chat), plus Sonarr/Radarr if you use them.
-4. Start it and watch the first pass:
-   ```sh
-   docker compose up -d && docker compose logs -f
-   ```
-5. Once the report-only findings look right, set `REPORT_ONLY: "0"` and `docker compose up -d`.
+#### docker cli
+
+```sh
+docker run -d \
+  --name=ratingguard \
+  --restart=unless-stopped \
+  -e TZ=Etc/UTC \
+  -e PLEX_URL=http://<plex-ip>:32400 \
+  -e PLEX_TOKEN=... \
+  -e ANTHROPIC_API_KEY=... \
+  -e TELEGRAM_BOT_TOKEN=... \
+  -e TELEGRAM_ALLOWED_USERS=123456789:Sam \
+  -e REPORT_ONLY=1 \
+  -v ratingguard-data:/data \
+  --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+  ghcr.io/kc3bzu/plex-ratingguard:latest
+```
+
+### 3. First run
+
+`docker compose logs -f ratingguard` (or `docker logs -f ratingguard`) shows the first pass
+over your library. In report-only mode, findings arrive in Telegram with *Allow as is* /
+*Hold now* buttons and nothing changes on its own. Once they look right, set `REPORT_ONLY=0`
+and recreate the container.
+
+The image has a Docker `HEALTHCHECK`, and `/data/health.json` names any problem (Plex stream
+down, API key rejected, checks failing) for monitoring tools like Uptime Kuma.
+
+## Updating
+
+```sh
+docker compose pull ratingguard && docker compose up -d ratingguard
+docker image prune   # optional: remove the old image
+```
+
+With `docker run`: `docker pull` the image, then `docker rm -f ratingguard` and run the same
+command again. State lives in `/data`, so nothing is lost. Changes are listed in
+[CHANGELOG.md](https://github.com/KC3BZU/plex-ratingguard/blob/main/CHANGELOG.md) and on the
+[releases page](https://github.com/KC3BZU/plex-ratingguard/releases). Tools like
+[Diun](https://crazymax.dev/diun/) or Watchtower can tell you when a new image is out.
 
 ## Configuration
 
-Credentials go in `.env` (or any of: env var `NAME`, a file named by `NAME_FILE`, or a Docker
-secret at `/run/secrets/<name in lower case>`).
+Every setting is an environment variable. Credentials can also come from a file named by
+`NAME_FILE` (e.g. `PLEX_TOKEN_FILE=/run/secrets/plex_token`), or a Docker secret mounted at
+`/run/secrets/<name in lower case>`.
 
 | Credential | Required | |
 |---|---|---|
-| `PLEX_TOKEN` | yes | From `plex-login` above. |
+| `PLEX_TOKEN` | yes | From `plex-login` ([step 1](#1-get-a-plex-token)). |
 | `ANTHROPIC_API_KEY` | yes | |
 | `TELEGRAM_BOT_TOKEN` | no | Alerts and the bot. |
 | `SONARR_API_KEY`, `RADARR_API_KEY` | with their URL | Sonarr/Radarr > Settings > General. |
@@ -194,10 +316,20 @@ Everything ratingguard does is written to `/data/audit.jsonl`; model spend to `/
   listed user taps Apply.
 - Plex and Sonarr/Radarr access is read-only except Plex rating and label edits.
 
+## Building locally
+
+```sh
+git clone https://github.com/KC3BZU/plex-ratingguard && cd plex-ratingguard
+docker build -t ratingguard:local .
+pip install -r requirements.txt pytest && python -m pytest tests   # offline tests
+```
+
+Issues and pull requests are welcome.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/KC3BZU/plex-ratingguard/blob/main/LICENSE)
 
 The ratingguard logo was generated with OpenAI image generation. Any copyright the project
 author holds in the logo is licensed under this repository's MIT License. See
-[assets/LOGO-PROVENANCE.md](assets/LOGO-PROVENANCE.md).
+[assets/LOGO-PROVENANCE.md](https://github.com/KC3BZU/plex-ratingguard/blob/main/assets/LOGO-PROVENANCE.md).
