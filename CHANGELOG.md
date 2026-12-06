@@ -34,6 +34,9 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   fully screened; `/status` shows how many. The show prompt now says how many episodes it has.
 - Existing databases are migrated in place; items already seen count as screened, so the
   upgrade doesn't re-check the library.
+- Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
+  and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
+  Dependabot proposes weekly updates. (#1)
 
 ## 0.1.1 (2026-12-06)
 
