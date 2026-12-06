@@ -5,6 +5,8 @@ import time
 import urllib.parse
 import urllib.request
 
+from noredirect import OPENER
+
 log = logging.getLogger('ratingguard.arr')
 
 
@@ -16,7 +18,7 @@ class Arr:
     def _get(self, path, **params):
         q = urllib.parse.urlencode(params)
         req = urllib.request.Request(f'{self.url}/api/v3/{path}?{q}', headers={'X-Api-Key': self.key})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with OPENER.open(req, timeout=20) as r:
             return json.loads(r.read())
 
     def certification(self, ids):

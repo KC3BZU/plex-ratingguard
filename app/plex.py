@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from noredirect import OPENER
+
 log = logging.getLogger('ratingguard.plex')
 
 PRODUCT = 'ratingguard'
@@ -25,8 +27,10 @@ class Plex:
                         'X-Plex-Product': PRODUCT, 'Accept': 'application/json'}
 
     def _req(self, method, url, timeout=30):
+        # Every request here sends the token, the upstream metadata one included: never follow
+        # a redirect with it.
         req = urllib.request.Request(url, method=method, headers=self.headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=timeout) as r:
             body = r.read()
         return json.loads(body) if body else {}
 
@@ -97,7 +101,7 @@ class Plex:
         stream ends; the caller reconnects."""
         req = urllib.request.Request(f'{self.url}/:/eventsource/notifications?filters=timeline',
                                      headers=self.headers)
-        with urllib.request.urlopen(req, timeout=90) as r:   # Plex pings every ~10 s
+        with OPENER.open(req, timeout=90) as r:   # Plex pings every ~10 s
             kind = None
             for raw in r:
                 if stop.is_set():
@@ -123,6 +127,7 @@ class Plex:
 
 def pin_login(client_id, wait=600):
     """Device sign-in (`ratingguard.py plex-login`): prints a code for plex.tv/link, returns the token."""
+    # No token is sent here (the response carries it), so plain urlopen is fine.
     h = {'X-Plex-Client-Identifier': client_id, 'X-Plex-Product': PRODUCT,
          'X-Plex-Device-Name': 'ratingguard', 'Accept': 'application/json'}
     req = urllib.request.Request('https://plex.tv/api/v2/pins', data=b'', method='POST', headers=h)
