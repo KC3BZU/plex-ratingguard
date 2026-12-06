@@ -1,0 +1,281 @@
+"""Offline regression tests for hold targets (#2) and stale approvals/restores (#3).
+
+Plex and Telegram are fakes; nothing leaves the process.
+"""
+import copy
+import importlib
+import os
+import sqlite3
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'app'))
+
+UID = 111
+
+
+class FakePlex:
+    def __init__(self, items, upstream=None):
+        self.items = {i['ratingKey']: i for i in items}
+        self.upstream = upstream or {}
+        self.writes = []
+
+    def item(self, rk):
+        it = self.items.get(rk)
+        return copy.deepcopy(it) if it else None
+
+    def children(self, rk):
+        return [copy.deepcopy(i) for i in self.items.values() if i.get('grandparentRatingKey') == rk]
+
+    def upstream_rating(self, guid):
+        return self.upstream.get(guid)
+
+    def set_rating(self, item, rating, add_label=None, remove_label=None):
+        self.writes.append((item['ratingKey'], rating))
+        self.items[item['ratingKey']]['contentRating'] = rating
+        lock(self.items[item['ratingKey']])
+
+
+class FakeTg:
+    def __init__(self):
+        self.sent, self.edits, self.answers = [], [], []
+
+    def send(self, chat_id, text, buttons=None):
+        self.sent.append((chat_id, text, buttons))
+        return {'message_id': len(self.sent)}
+
+    def edit(self, chat_id, message_id, text, buttons=None):
+        self.edits.append((chat_id, message_id, text))
+
+    def call(self, method, **kw):
+        self.answers.append(kw.get('text'))
+
+
+def lock(it):
+    it['Field'] = [{'name': 'contentRating', 'locked': True}]
+    return it
+
+
+def movie(rk, rating, **kw):
+    return {'ratingKey': rk, 'type': 'movie', 'title': f'Movie {rk}', 'contentRating': rating,
+            'librarySectionID': 1, 'guid': f'plex://movie/{rk}', **kw}
+
+
+def show(rk, rating, **kw):
+    return {'ratingKey': rk, 'type': 'show', 'title': f'Show {rk}', 'contentRating': rating,
+            'librarySectionID': 2, 'guid': f'plex://show/{rk}', **kw}
+
+
+def episode(rk, show_rk, rating, **kw):
+    return {'ratingKey': rk, 'type': 'episode', 'title': f'Ep {rk}', 'contentRating': rating,
+            'grandparentRatingKey': show_rk, 'grandparentTitle': f'Show {show_rk}',
+            'parentIndex': 1, 'index': int(rk), 'librarySectionID': 2, **kw}
+
+
+@pytest.fixture
+def mk(tmp_path, monkeypatch):
+    """mk(items, kid='TV-Y,TV-G,G', upstream=None, report_only=False) -> (rg module, guard)"""
+    def make(items, kid='TV-Y,TV-G,G', upstream=None, report_only=False):
+        for k in list(os.environ):
+            if k.startswith(('PLEX_', 'TELEGRAM_', 'ANTHROPIC_', 'SONARR_', 'RADARR_', 'KID_')):
+                monkeypatch.delenv(k)
+        monkeypatch.setenv('DATA_DIR', str(tmp_path))
+        monkeypatch.setenv('SECRETS_DIR', str(tmp_path / 'secrets'))
+        monkeypatch.setenv('PLEX_TOKEN', 'plex-test')
+        monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test')
+        monkeypatch.setenv('KID_RATINGS', kid)
+        monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', f'{UID}:Parent')
+        monkeypatch.setenv('REPORT_ONLY', '1' if report_only else '0')
+        monkeypatch.setenv('HEALTH_FILE', str(tmp_path / 'health.json'))
+        for m in ('llm', 'chat', 'ratingguard'):
+            sys.modules.pop(m, None)
+        rg = importlib.import_module('ratingguard')
+        g = rg.Guard()
+        g.plex, g.tg = FakePlex(items, upstream), FakeTg()
+        return rg, g
+    return make
+
+
+def cb(data, chat=UID, message_id=1):
+    return {'id': 'q', 'from': {'id': UID}, 'data': data,
+            'message': {'chat': {'id': chat}, 'message_id': message_id, 'text': 'msg'}}
+
+
+# ---------------------------------------------------------------- #2 targets
+
+def test_safe_target_custom_kid_ratings(mk):
+    rg, _ = mk([], kid='TV-Y,TV-G,TV-Y7,TV-PG,G,PG')
+    tv, film = episode('1', '9', 'TV-Y'), movie('2', 'G')
+    assert rg.safe_target(tv, ['TV-Y7'], walk=False) is None       # kid-visible
+    assert rg.safe_target(tv, ['TV-Y7']) == 'TV-14'               # walks past TV-PG too
+    assert rg.safe_target(film, [None]) == 'PG-13'                # fallback skips visible PG
+    assert rg.safe_target(film, ['TV-MA']) == 'R'                 # wrong system: by age
+    assert rg.safe_target(film, ['gb/15']) == 'R'
+
+
+def test_safe_target_defaults_and_never_loosens(mk):
+    rg, _ = mk([])
+    assert rg.safe_target(show('1', 'TV-Y'), [None]) == 'TV-PG'
+    assert rg.safe_target(movie('2', 'G'), ['PG-13']) == 'PG-13'
+    assert rg.safe_target(show('3', 'TV-Y'), ['TV-Y7']) == 'TV-Y7'  # evidence outside kid set
+    # target must be stricter than the current rating
+    assert rg.safe_target(show('4', 'TV-PG'), ['TV-PG'], walk=False) is None
+
+
+def test_no_safe_target_when_everything_visible(mk):
+    rg, _ = mk([], kid='TV-Y,TV-G,TV-Y7,TV-Y7-FV,TV-PG,TV-14,TV-MA')
+    assert rg.safe_target(show('1', 'TV-G'), ['TV-MA']) is None
+
+
+def test_rules_hold_keeps_prior_stricter_rating(mk):
+    rg, g = mk([show('1', 'TV-Y')], upstream={'plex://show/1': 'TV-G'})
+    g.store.save_item(show('1', 'TV-14'), 'TV-14', False)          # seen before as TV-14
+    g.process(['1'])
+    assert g.plex.writes == [('1', 'TV-14')]                       # not TV-G (kid-visible)
+
+
+def test_rules_no_target_records_finding(mk):
+    kid = 'TV-Y,TV-G,TV-Y7,TV-Y7-FV,TV-PG,TV-14,TV-MA'
+    rg, g = mk([show('1', 'TV-Y')], kid=kid, upstream={'plex://show/1': 'TV-MA'})
+    g.process(['1'])
+    assert g.plex.writes == []
+    assert len(g.store.findings()) == 1
+    assert any('Needs you' in t for _, t, _ in g.tg.sent)
+    assert any('need a rating set by hand' in p for p in g.health()['problems'])
+    g.process(['1'])                                               # not reported twice
+    assert len(g.store.findings()) == 1
+    lock(g.plex.items['1'])                                        # a parent decides
+    g.process(['1'])
+    assert g.store.findings() == []
+    assert not any('by hand' in p for p in g.health()['problems'])
+
+
+class Checker:
+    def __init__(self, light, deep=None):
+        self.l, self.d, self.deep_calls = light, deep, 0
+
+    def light(self, sub):
+        return self.l
+
+    def deep(self, sub):
+        self.deep_calls += 1
+        return self.d
+
+
+def test_light_unsafe_target_falls_through_to_deep(mk):
+    rg, g = mk([movie('1', 'G')], kid='G,PG,TV-Y,TV-G')
+    g.checker = Checker({'plausible': False, 'expected_rating': 'PG', 'confidence': 0.9},
+                        {'verdict': 'hold', 'suitable_rating': 'PG', 'reason': 'scary'})
+    g.llm_check([(g.plex.item('1'), g.evidence(g.plex.item('1'), None))], None)
+    assert g.checker.deep_calls == 1
+    assert g.plex.writes == [('1', 'PG-13')]                       # PG is visible: walk up
+
+
+def test_light_safe_target_holds(mk):
+    rg, g = mk([movie('1', 'G')])
+    g.checker = Checker({'plausible': False, 'expected_rating': 'pg-13', 'confidence': 0.9})
+    g.llm_check([(g.plex.item('1'), g.evidence(g.plex.item('1'), None))], None)
+    assert g.plex.writes == [('1', 'PG-13')] and g.checker.deep_calls == 0
+
+
+def test_hold_now_validates_target(mk):
+    rg, g = mk([movie('1', 'G')], report_only=True)
+    # A finding stored before this fix (or before KID_RATINGS changed) with a visible target.
+    hid = g.store.add_hold('Movie 1', 'rules', 'x', 'G', {'1': 'G'}, 'would-hold')
+    g.on_callback(cb(f'hold:{hid}'))
+    assert g.plex.writes == []
+    assert 'would not hide them' in g.tg.edits[-1][2]
+
+
+# ---------------------------------------------------------------- #3 stale decisions
+
+def proposal(g, it, new):
+    pid = g.store.add_proposal(it['ratingKey'], it['title'], it.get('contentRating'), new, 'why',
+                               old_locked=rg_locked(it))
+    g.store.set_proposal(pid, chat_id=UID, message_id=7)
+    return pid
+
+
+def rg_locked(it):
+    return any(f.get('locked') for f in it.get('Field') or [])
+
+
+def test_stale_proposal_not_applied(mk):
+    rg, g = mk([movie('1', 'PG')])
+    pid = proposal(g, g.plex.item('1'), 'G')
+    g.plex.items['1']['contentRating'] = 'R'                       # changed after the proposal
+    g.on_callback(cb(f'apply:{pid}', message_id=7))
+    assert g.plex.writes == []
+    assert g.store.proposal(pid)['state'] == 'stale'
+    assert 'Not applied' in g.tg.edits[-1][2]
+
+
+def test_proposal_locked_since_not_applied(mk):
+    rg, g = mk([movie('1', 'PG')])
+    pid = proposal(g, g.plex.item('1'), 'G')
+    lock(g.plex.items['1'])
+    g.on_callback(cb(f'apply:{pid}', message_id=7))
+    assert g.plex.writes == []
+
+
+def test_proposal_bound_to_its_message_and_chat(mk):
+    rg, g = mk([movie('1', 'PG')])
+    pid = proposal(g, g.plex.item('1'), 'G')
+    g.on_callback(cb(f'apply:{pid}', message_id=8))                # another message
+    g.on_callback(cb(f'apply:{pid}', chat=-100, message_id=7))     # a group chat
+    assert g.plex.writes == []
+    g.on_callback(cb(f'apply:{pid}', message_id=7))
+    assert g.plex.writes == [('1', 'G')]
+    g.on_callback(cb(f'apply:{pid}', message_id=7))                # repeated tap
+    assert g.plex.writes == [('1', 'G')] and g.tg.answers[-1] == 'Already applied.'
+
+
+def test_show_apply_preserves_locked_episodes(mk):
+    eps = [episode('11', '1', 'TV-14'), lock(episode('12', '1', 'TV-MA')), episode('13', '1', 'TV-Y')]
+    rg, g = mk([show('1', 'TV-14')] + eps)
+    pid = proposal(g, g.plex.item('1'), 'TV-Y')
+    text, _ = g.proposal_message(g.store.proposal(pid), g.plex.item('1'))
+    assert '1 would change too' in text and '1 with their own locked rating' in text
+    g.on_callback(cb(f'apply:{pid}', message_id=7))
+    assert sorted(g.plex.writes) == [('1', 'TV-Y'), ('11', 'TV-Y')]
+    assert g.plex.items['12']['contentRating'] == 'TV-MA'
+    assert '1 episode(s) with their own locked rating' in g.tg.edits[-1][2]
+
+
+def test_stale_restore_skipped(mk):
+    rg, g = mk([movie('1', 'PG'), movie('2', 'PG')])
+    hid = g.store.add_hold('x', 'rules', 'r', 'PG', {'1': 'G', '2': 'G'}, 'held')
+    g.plex.items['2']['contentRating'] = 'R'                       # a parent changed it later
+    g.on_callback(cb(f'allow:{hid}'))
+    assert g.plex.writes == [('1', 'G')]
+    assert '1 left alone' in g.tg.edits[-1][2]
+
+
+def test_would_hold_buttons_skip_stale_items(mk):
+    rg, g = mk([movie('1', 'G'), movie('2', 'PG-13')], report_only=True)
+    hid = g.store.add_hold('x', 'rules', 'r', 'PG', {'1': 'G', '2': 'G'}, 'would-hold')
+    g.on_callback(cb(f'ok:{hid}'))
+    assert g.plex.writes == [('1', 'G')]
+    assert '1 item(s) left alone' in g.tg.edits[-1][2]
+
+
+def test_callback_from_other_chat_refused(mk):
+    rg, g = mk([movie('1', 'G')], report_only=True)
+    hid = g.store.add_hold('x', 'rules', 'r', 'PG', {'1': 'G'}, 'would-hold')
+    g.on_callback(cb(f'hold:{hid}', chat=-100))
+    assert g.plex.writes == [] and g.tg.answers[-1] == 'Not allowed here.'
+
+
+def test_proposals_migration(tmp_path):
+    import store
+    path = str(tmp_path / 'old.db')
+    db = sqlite3.connect(path)
+    db.executescript(store.SCHEMA.replace(',\n  old_locked integer', ''))
+    db.execute("insert into proposals(rk,state,ts) values('1','proposed',?)", (time.time(),))
+    db.commit()
+    db.close()
+    s = store.Store(path)
+    assert s.proposal(1)['old_locked'] is None
+    store.Store(path)                                              # idempotent

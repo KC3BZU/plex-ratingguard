@@ -77,7 +77,7 @@ TOOLS = [
      'description': 'Ask the parent to confirm rating changes. Sends one Telegram message per title '
                     'with Apply / Skip buttons; nothing changes until they tap Apply. Applying sets '
                     'and locks the rating (for a show, also on its episodes that would otherwise '
-                    'disagree). Up to 15 titles per call.',
+                    'disagree, except episodes with their own locked rating). Up to 15 titles per call.',
      'input_schema': {'type': 'object', 'properties': {'changes': {
          'type': 'array', 'maxItems': 15, 'items': {'type': 'object', 'properties': {
              'id': {'type': 'string'},
@@ -247,8 +247,8 @@ class Chat:
                 sent.append({'id': c['id'], 'error': f'unknown rating {new!r}'})
                 continue
             pid = self.g.store.add_proposal(it['ratingKey'], _name(it), it.get('contentRating'),
-                                            new, c.get('note') or '')
-            text, buttons = self.g.proposal_message(self.g.store.proposal(pid))
+                                            new, c.get('note') or '', old_locked=_locked(it))
+            text, buttons = self.g.proposal_message(self.g.store.proposal(pid), it)
             msg = self.g.tg.send(chat_id, text, buttons)
             self.g.store.set_proposal(pid, chat_id=chat_id, message_id=msg['message_id'])
             sent.append({'id': c['id'], 'title': _name(it), 'proposal': pid, 'status': 'waiting for tap'})

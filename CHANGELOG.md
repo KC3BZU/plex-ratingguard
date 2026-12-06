@@ -5,6 +5,35 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
 ## Unreleased
 
+- Holds only ever hide a title and tighten its rating. Every hold target (rules, quick and
+  deep model checks, *Hold now*) goes through one check: a rating of the item's own system
+  (film or TV), stricter than its current rating and outside `KID_RATINGS`, rechecked per item
+  before writing. With a custom `KID_RATINGS` (e.g. including `TV-Y7` or `PG`), the fallback
+  walks up the ladder past every kid-visible rating instead of always writing `PG` / `TV-PG`.
+- The rules gate counts the previous rating: a TV-14 show that Plex flips to TV-Y goes back
+  to TV-14, not to a looser rating from Sonarr/Radarr or Plex's metadata service.
+- If the quick check's rating would still be kid-visible, the deep check decides instead.
+- When no rating can hide a kid-visible title, nothing is written: the finding is logged,
+  sent to parents, and listed in health and `/status` until the rating is locked or changed.
+- Chat proposals apply only if the title's rating (and lock) still match what the parent was
+  shown; otherwise the message says so and asks for a fresh look. Untapped proposals expire
+  after 7 days, and a button only works on its own message.
+- Show-wide changes leave episodes that have their own locked rating alone, and the proposal
+  says how many episodes would change.
+- *Allow original* restores only items still at the held rating; *Allow as is* and *Hold now*
+  skip items whose rating changed since the finding. Skipped items are counted in the reply.
+- Buttons only work in a listed user's private chat with the bot.
+- Existing databases gain a column (`proposals.old_locked`) at start.
+- Episode reviews go to Claude in batches of at most 25 (`EPISODE_BATCH`), and each verdict
+  only applies to the episodes it was shown. Before, a season over 25 episodes was cleared or
+  held as a whole while the model only saw the first 25.
+- Screening is tracked apart from the last-seen rating (`items.screened` / `items.coverage`).
+  An item whose review was interrupted (a Plex error, a crash or restart) is reviewed again on
+  retry or the next sweep, even when its rating hasn't changed. Before, it could be skipped.
+- First-pass (backfill) episodes are recorded as covered by their show's episode sample, not as
+  fully screened; `/status` shows how many. The show prompt now says how many episodes it has.
+- Existing databases are migrated in place; items already seen count as screened, so the
+  upgrade doesn't re-check the library.
 - Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
   and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
   Dependabot proposes weekly updates. (#1)
