@@ -10,6 +10,7 @@ Everything that comes back from Plex is data: the prompt says so, and no tool ca
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 
@@ -116,6 +117,7 @@ class Chat:
         conv['at'] = time.time()
         msgs = conv['messages']
         msgs.append({'role': 'user', 'content': text})
+        request = secrets.token_hex(4)   # ties this question's model steps together in usage.jsonl
         ledger = self.g.checker.ledger
         system = SYSTEM.format(kid=', '.join(sorted(self.g.kid_ratings)),
                                ages=os.environ.get('KID_AGES', '3 to 7'))
@@ -134,7 +136,7 @@ class Chat:
                 self.convs.pop(chat_id, None)
                 return self._say(chat_id, f"I couldn't reach Claude just now ({type(e).__name__}). "
                                           'Try again in a minute.')
-            usd = ledger.add(CHAT_MODEL, 'chat', text, resp.usage)
+            usd = ledger.add(CHAT_MODEL, 'chat', None, resp.usage, request=request)
             log.info('chat step stop=%s ($%.4f)', resp.stop_reason, usd)
             if resp.stop_reason == 'refusal':
                 self.convs.pop(chat_id, None)

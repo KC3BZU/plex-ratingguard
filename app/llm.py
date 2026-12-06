@@ -47,21 +47,57 @@ AUTH_HELP = ('Anthropic API key rejected ({code}): it has expired or been revoke
 
 
 class Ledger:
+    """Spend per day, appended to usage.jsonl: time, day, gate, model, token counts and cost.
+
+    Screening gates ('light', 'deep') record the title they checked as subject; chat records
+    only an opaque request id, never the parent's text. Records older than KEEP_DAYS are
+    pruned at startup and at each day rollover."""
+    KEEP_DAYS = int(os.environ.get('USAGE_KEEP_DAYS', '90'))
+
     def __init__(self, data_dir):
         self.lock = threading.Lock()
         self.path = os.path.join(data_dir, 'usage.jsonl')
         self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
         self.chat_budget = CHAT_BUDGET
+        for r in self._prune():
+            if r.get('day') == self.today:
+                self.spent += r.get('usd', 0)
+                if r.get('gate') == 'chat':
+                    self.chat_spent += r.get('usd', 0)
+
+    def _prune(self):
+        """Drop records older than KEEP_DAYS and chat text left by older versions; return the
+        records kept. The file is only rewritten when something changed."""
         try:
             with open(self.path) as f:
-                for line in f:
-                    r = json.loads(line)
-                    if r.get('day') == self.today:
-                        self.spent += r.get('usd', 0)
-                        if r.get('gate') == 'chat':
-                            self.chat_spent += r.get('usd', 0)
+                lines = f.readlines()
         except FileNotFoundError:
-            pass
+            return []
+        cutoff = (datetime.date.fromisoformat(self.today)
+                  - datetime.timedelta(days=self.KEEP_DAYS)).isoformat()
+        kept, changed = [], False
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                changed = True
+                continue
+            if r.get('day', '') < cutoff:
+                changed = True
+                continue
+            if r.get('gate') == 'chat' and 'subject' in r:
+                r.pop('subject')
+                changed = True
+            kept.append(r)
+        if changed:
+            tmp = self.path + '.tmp'
+            try:
+                with open(tmp, 'w') as f:
+                    f.writelines(json.dumps(r) + '\n' for r in kept)
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log.warning('pruning %s: %s', self.path, e)
+        return kept
 
     @staticmethod
     def _day():
@@ -70,6 +106,7 @@ class Ledger:
     def _rollover(self):
         if self._day() != self.today:
             self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
+            self._prune()
 
     def remaining(self):
         """For the automatic checks (chat spend not counted)."""
@@ -86,7 +123,9 @@ class Ledger:
         self.remaining()
         return self.spent
 
-    def add(self, model, gate, subject, usage):
+    def add(self, model, gate, subject, usage, request=None):
+        """subject: the title a screening gate checked. Ignored for gate 'chat', whose
+        records carry only the opaque request id."""
         pin, pout = PRICES.get(model, PRICES['claude-opus-5-5'])
         u = {k: getattr(usage, k, 0) or 0 for k in
              ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
@@ -100,8 +139,12 @@ class Ledger:
             self.spent += usd
             if gate == 'chat':
                 self.chat_spent += usd
-            rec = {'ts': time.time(), 'day': self.today, 'gate': gate, 'model': model,
-                   'subject': subject[:120], 'usd': round(usd, 5), 'searches': searches, **u}
+            rec = {'ts': time.time(), 'day': self.today, 'gate': gate, 'model': model}
+            if subject and gate != 'chat':
+                rec['subject'] = subject[:120]
+            if request:
+                rec['request'] = request
+            rec.update(usd=round(usd, 5), searches=searches, **u)
             with open(self.path, 'a') as f:
                 f.write(json.dumps(rec) + '\n')
         return usd

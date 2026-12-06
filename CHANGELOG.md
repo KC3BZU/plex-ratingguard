@@ -5,6 +5,12 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
 ## Unreleased
 
+- Telegram bot answers only in private chats: messages and button taps from groups are
+  ignored, even from a user on `TELEGRAM_ALLOWED_USERS` (#5).
+- `usage.jsonl` no longer stores chat text: chat records carry a random request id instead.
+  Records older than `USAGE_KEEP_DAYS` (default 90) are pruned at startup and at midnight,
+  which also strips chat text written by earlier versions (#6).
+- README: what `audit.jsonl`, `usage.jsonl` and the database store.
 - Holds only ever hide a title and tighten its rating. Every hold target (rules, quick and
   deep model checks, *Hold now*) goes through one check: a rating of the item's own system
   (film or TV), stricter than its current rating and outside `KID_RATINGS`, rechecked per item
@@ -39,6 +45,9 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   plain `http://`). A redirect is now an error naming both addresses; set the URL to the final
   address. Covers the Plex library client, the Plex event stream, Plex's upstream metadata
   lookup and the Sonarr/Radarr clients.
+- Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
+  and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
+  Dependabot proposes weekly updates. (#1)
 
 ## 0.1.1 (2026-12-06)
 
