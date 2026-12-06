@@ -3,6 +3,15 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- Telegram bot answers only in private chats: messages and button taps from groups are
+  ignored, even from a user on `TELEGRAM_ALLOWED_USERS` (#5).
+- `usage.jsonl` no longer stores chat text: chat records carry a random request id instead.
+  Records older than `USAGE_KEEP_DAYS` (default 90) are pruned at startup and at midnight,
+  which also strips chat text written by earlier versions (#6).
+- README: what `audit.jsonl`, `usage.jsonl` and the database store.
+
 ## 0.1.1 (2026-12-06)
 
 Documentation and packaging only; no change to how ratingguard behaves.
