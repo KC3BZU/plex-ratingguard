@@ -40,6 +40,11 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   fully screened; `/status` shows how many. The show prompt now says how many episodes it has.
 - Existing databases are migrated in place; items already seen count as screened, so the
   upgrade doesn't re-check the library.
+- Requests that carry the Plex token or a Sonarr/Radarr API key no longer follow redirects
+  (Python's default would re-send the credential to the new address, even another host or
+  plain `http://`). A redirect is now an error naming both addresses; set the URL to the final
+  address. Covers the Plex library client, the Plex event stream, Plex's upstream metadata
+  lookup and the Sonarr/Radarr clients.
 - Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
   and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
   Dependabot proposes weekly updates. (#1)

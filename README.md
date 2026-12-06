@@ -302,6 +302,12 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `DATA_DIR` | `/data` | |
 | `HEALTH_FILE` | `/data/health.json` | `{"ok": bool, "problems": [...], ...}`, rewritten every few seconds. |
 
+Plain `http://` URLs for Plex, Sonarr and Radarr are fine on a trusted home LAN; `https://`
+works too, with certificate checks. Requests that carry the Plex token or an API key never
+follow redirects, so they can't be sent on to another host or downgraded to `http://`. Point
+each URL at the final address, with the right scheme and port: a redirect shows up as an error
+naming both addresses.
+
 Spend figures are estimates from token counts; the Anthropic Console has the real bill. Set a
 spend limit there too.
 
