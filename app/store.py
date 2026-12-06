@@ -1,4 +1,4 @@
-"""SQLite state: the last rating seen per item, holds, and LLM retries."""
+"""SQLite state: the last rating seen per item, what was screened, holds, and LLM retries."""
 import json
 import sqlite3
 import threading
@@ -7,7 +7,8 @@ import time
 SCHEMA = """
 create table if not exists items (
   rk text primary key, type text, title text, show_rk text, season integer,
-  rating text, locked integer, updated_at integer, first_seen real, last_checked real);
+  rating text, locked integer, updated_at integer, first_seen real, last_checked real,
+  screened text, coverage text);
 create table if not exists holds (
   id integer primary key autoincrement, title text, gate text, reason text, target text,
   originals text, state text, ts real, chat_id integer, message_id integer, decided_by text);
@@ -35,6 +36,15 @@ class Store:
                 cols = {r[1] for r in self.db.execute(f'pragma table_info({table})')}
                 if col not in cols:
                     self.db.execute(f'alter table {table} add column {col} {typ}')
+            cols = {r[1] for r in self.db.execute('pragma table_info(items)')}
+            if 'coverage' not in cols:
+                # Older databases only had the observed rating. Treat what they already saw as
+                # screened (else the upgrade re-checks the whole library), except items that were
+                # waiting on an LLM retry.
+                self.db.execute('alter table items add column screened text')
+                self.db.execute('alter table items add column coverage text')
+                self.db.execute("update items set screened=rating, coverage='legacy' "
+                                'where rk not in (select rk from pending)')
 
     def q(self, sql, *args):
         with self.lock:
@@ -67,6 +77,16 @@ class Store:
                it['ratingKey'], it['type'], display_title(it), it.get('grandparentRatingKey'),
                it.get('parentIndex'), rating, int(locked), it.get('updatedAt') or 0, now,
                now if checked else None)
+
+    # Screening is tracked apart from the observed rating: save_item advances `rating` as soon
+    # as an item is seen; `screened`/`coverage` only move when its review finished. An item
+    # whose screened rating isn't its observed one (or has no coverage) still owes a review,
+    # so a crash between the two can't skip it.
+    def mark_screened(self, rk, rating, coverage):
+        self.q('update items set screened=?, coverage=? where rk=?', rating, coverage, rk)
+
+    def coverage_counts(self):
+        return {r['coverage']: r['n'] for r in self.q('select coverage, count(*) n from items group by coverage')}
 
     def count_items(self):
         return self.one('select count(*) n from items')['n']

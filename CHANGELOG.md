@@ -24,6 +24,16 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   skip items whose rating changed since the finding. Skipped items are counted in the reply.
 - Buttons only work in a listed user's private chat with the bot.
 - Existing databases gain a column (`proposals.old_locked`) at start.
+- Episode reviews go to Claude in batches of at most 25 (`EPISODE_BATCH`), and each verdict
+  only applies to the episodes it was shown. Before, a season over 25 episodes was cleared or
+  held as a whole while the model only saw the first 25.
+- Screening is tracked apart from the last-seen rating (`items.screened` / `items.coverage`).
+  An item whose review was interrupted (a Plex error, a crash or restart) is reviewed again on
+  retry or the next sweep, even when its rating hasn't changed. Before, it could be skipped.
+- First-pass (backfill) episodes are recorded as covered by their show's episode sample, not as
+  fully screened; `/status` shows how many. The show prompt now says how many episodes it has.
+- Existing databases are migrated in place; items already seen count as screened, so the
+  upgrade doesn't re-check the library.
 
 ## 0.1.1 (2026-12-06)
 
