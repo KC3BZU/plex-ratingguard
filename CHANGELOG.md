@@ -3,7 +3,10 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.2.0 (2026-12-06)
+
+Security and correctness fixes from a review of 0.1. Existing installs: read the changes below
+before upgrading; behaviour that people see changed.
 
 - Telegram bot answers only in private chats: messages and button taps from groups are
   ignored, even from a user on `TELEGRAM_ALLOWED_USERS` (#5).
