@@ -10,3 +10,6 @@ tests
 .pytest_cache
 .venv
 .DS_Store
+assets
+docs
+README.md
