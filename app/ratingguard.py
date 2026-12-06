@@ -65,6 +65,7 @@ SWEEP_HOURS = float(os.environ.get('SWEEP_HOURS', '6'))
 RETRY_MINUTES = int(os.environ.get('LLM_RETRY_MINUTES', '30'))
 G1_MIN_CONFIDENCE = float(os.environ.get('GATE1_MIN_CONFIDENCE', '0.6'))
 BACKFILL_BUDGET = float(os.environ.get('BACKFILL_BUDGET_USD', '4.00'))
+EPISODE_BATCH = 25            # episodes per LLM review; every one is in the prompt
 STREAM_GRACE = 300            # event stream down this long = unhealthy
 LABEL = 'ratingguard-held'
 PROPOSAL_TTL = 7 * 86400   # an untapped chat proposal older than this asks for a fresh look
@@ -131,6 +132,11 @@ def safe_target(it, candidates, prior=None, walk=True):
         if ratings.AGES[r] >= need and tightens(it, r):
             return r
     return None
+
+
+def unscreened(old, rating):
+    """True if this item's last review didn't finish at its current rating."""
+    return old is None or old['coverage'] is None or old['screened'] != rating
 
 
 # ---------------------------------------------------------------- the guard
@@ -212,8 +218,9 @@ class Guard:
             for type_no in ((1,) if kind == 'movie' else (2, 4)):
                 for it in self.plex.all_items(sec, type_no):
                     old = self.store.item(it['ratingKey'])
+                    rating = it.get('contentRating') or None
                     if (old is None or (it.get('updatedAt') or 0) > (old['updated_at'] or 0)
-                            or (it.get('contentRating') or None) != old['rating']):
+                            or rating != old['rating'] or unscreened(old, rating)):
                         self.enqueue(it['ratingKey'], delay=0 if first else 5)
                         n += 1
         log.info('sweep queued %d item(s)', n)
@@ -298,40 +305,46 @@ class Guard:
             locked = is_locked(it)
             if locked:
                 self.store.save_item(it, rating, True)
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
                 self.store.resolve_findings(rk)   # a person decided
                 continue
             ev = self.evidence(it, show_of(it) if it['type'] == 'episode' else None)
             problems = self.rules(it, rating, old, ev)
             retry = self.store.one('select 1 from pending where rk=?', rk) is not None
-            changed = old is None or old['rating'] != rating
+            # Owed before the baseline moves: save_item leaves screened/coverage alone, so an
+            # exception from here on leaves the item unscreened and the retry still reviews it.
+            owed = unscreened(old, rating) or retry
             self.store.save_item(it, rating, False)
             if not kid_visible(rating):
                 self.store.resolve_findings(rk)
             if problems:
                 # The prior rating counts too: a TV-14 show that Plex flips to TV-Y, with Sonarr
                 # saying TV-G, goes back to TV-14, not to a TV-G that kids can still see.
-                target = safe_target(it, [ev['strictest']], prior=old['rating'] if old else None)
+                prior = None if old is None else old['screened'] if old['rating'] == rating else old['rating']
+                target = safe_target(it, [ev['strictest']], prior=prior)
                 key = (('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), target)
                        if it['type'] == 'episode' else ('title', rk))
                 g = rule_groups.setdefault(key, (target, [], []))
                 g[1].append(it)
                 g[2].extend(x for x in problems if x not in g[2])
-                self.store.drop_pending(rk)
                 continue
-            if not (changed or retry):
+            if not owed:
                 continue
             a = ratings.age(rating)
             if a is None or a >= 17:
                 # Unknown ratings aren't shown to kid profiles; TV-MA/R can't be too loose.
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
                 continue
             if ev.get('show_locked'):
-                self.store.drop_pending(rk)
+                self.done([it], 'skip')
                 continue          # approved show: no LLM check for its episodes
             if it['type'] == 'episode':
                 if self.backfilling:
-                    continue      # first pass: episodes get the rules only; their show gets the LLM
+                    # First pass: episodes get the rules only; their show gets the LLM with a
+                    # sample of episodes. Recorded as 'sample', not 'full', so it stays visible
+                    # as partial coverage; a later rating change gets a full review.
+                    self.done([it], 'sample')
+                    continue
                 key = ('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), rating)
             else:
                 key = ('title', rk)
@@ -339,10 +352,13 @@ class Guard:
 
         for target, items, problems in rule_groups.values():
             self.hold(items, target, '; '.join(problems), 'rules')
+            self.done(items, 'rules')
 
         for key, members in llm_groups.items():
             show = show_of(members[0][0]) if key[0] == 'ep' else None
-            self.llm_check(members, show)
+            # Bounded batches: a verdict only ever covers episodes the model was shown.
+            for i in range(0, len(members), EPISODE_BATCH):
+                self.llm_check(members[i:i + EPISODE_BATCH], show)
 
     # ---- evidence + rules
 
@@ -368,8 +384,10 @@ class Guard:
 
     def rules(self, it, rating, old, ev):
         p = []
-        if old is not None and old['rating'] and ratings.looser(rating, old['rating']):
-            p.append(f"rating loosened from {old['rating']} to {rating}")
+        # If an interrupted run already advanced the baseline, compare with what was screened.
+        prev = None if old is None else old['screened'] if old['rating'] == rating else old['rating']
+        if prev and ratings.looser(rating, prev):
+            p.append(f"rating loosened from {prev} to {rating}")
         if ratings.looser(rating, ev['arr']):
             p.append(f"{ev['arr_name'].capitalize()} says {ev['arr']}")
         if ratings.looser(rating, ev['upstream']):
@@ -393,13 +411,16 @@ class Guard:
                     'show': {**meta(show or {}), 'show_rating': ev['show_rating']},
                     'episodes': [{'episode': f"S{int(m.get('parentIndex') or 0):02d}E{int(m.get('index') or 0):02d}",
                                   'title': m.get('title'), 'summary': (m.get('summary') or '')[:600]}
-                                 for m, _ in members[:25]],
+                                 for m, _ in members],   # process() caps this at EPISODE_BATCH
                     'plex_rating': rating, 'ratings_by_source': srcs}
         sub = {'kind': it['type'], **meta(it), 'plex_rating': rating, 'ratings_by_source': srcs}
         if it['type'] == 'show':
-            eps = self.plex.children(it['ratingKey'])[:15]
+            # Evidence for the show's own rating only: the verdict never clears these episodes
+            # (they are reviewed on their own, or marked 'sample' during the first pass).
+            eps = self.plex.children(it['ratingKey'])
             sub['sample_episodes'] = [{'title': e.get('title'), 'summary': (e.get('summary') or '')[:300]}
-                                      for e in eps]
+                                      for e in eps[:15]]
+            sub['episodes_in_show'] = len(eps)
         return sub
 
     def llm_check(self, members, show):
@@ -431,9 +452,10 @@ class Guard:
             for i in items:
                 self.store.add_pending(i['ratingKey'], str(e)[:300], RETRY_MINUTES * 60)
 
-    def done(self, items):
+    def done(self, items, coverage='full'):
         for i in items:
             self.store.drop_pending(i['ratingKey'])
+            self.store.mark_screened(i['ratingKey'], i.get('contentRating') or None, coverage)
 
     # ---- holds
 
@@ -769,6 +791,7 @@ class Guard:
                  f"Report-only findings: {len(would)} (/review)",
                  f"Need a rating set by hand: {len(self.store.findings())}",
                  f"LLM retries pending: {n}",
+                 f"Episodes covered only by their show's sample: {self.store.coverage_counts().get('sample', 0)}",
                  f"API spend today: ${self.checker.ledger.spent_today():.3f} "
                  f"(checks budget ${llm.DAILY_BUDGET:.2f}, chat ${self.checker.ledger.chat_spent:.3f} "
                  f"of ${llm.CHAT_BUDGET:.2f})"]
