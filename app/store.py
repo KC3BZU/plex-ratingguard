@@ -16,8 +16,11 @@ create table if not exists pending (
 create table if not exists meta (k text primary key, v text);
 create table if not exists proposals (
   id integer primary key autoincrement, rk text, title text, old_rating text, new_rating text,
-  note text, state text, ts real, chat_id integer, message_id integer, decided_by text);
+  note text, state text, ts real, chat_id integer, message_id integer, decided_by text,
+  old_locked integer);
 """
+# Columns added after a release: (table, column, type). Added to existing databases at start.
+MIGRATIONS = [('proposals', 'old_locked', 'integer')]
 
 
 class Store:
@@ -28,6 +31,10 @@ class Store:
         with self.lock:
             self.db.execute('pragma journal_mode=wal')
             self.db.executescript(SCHEMA)
+            for table, col, typ in MIGRATIONS:
+                cols = {r[1] for r in self.db.execute(f'pragma table_info({table})')}
+                if col not in cols:
+                    self.db.execute(f'alter table {table} add column {col} {typ}')
 
     def q(self, sql, *args):
         with self.lock:
@@ -82,12 +89,25 @@ class Store:
     def open_holds(self):
         return self.q("select * from holds where state='held' order by ts")
 
+    # ---- findings: kid-visible titles no rating could hide (state 'no-target'), for a parent
+    def findings(self):
+        return self.q("select * from holds where state='no-target' order by ts")
+
+    def resolve_findings(self, rk):
+        """The item got a lock or a rating kids can't see: its findings are settled."""
+        for h in self.findings():
+            if rk in json.loads(h['originals']):
+                self.set_hold(h['id'], state='resolved')
+
     # ---- chat proposals (a rating change waiting for a tap)
-    def add_proposal(self, rk, title, old, new, note):
+    def add_proposal(self, rk, title, old, new, note, old_locked=None):
+        # old_rating/old_locked are what the parent is shown; Apply checks Plex still matches.
         with self.lock:
             cur = self.db.execute(
-                'insert into proposals(rk,title,old_rating,new_rating,note,state,ts) values(?,?,?,?,?,?,?)',
-                (rk, title, old, new, note, 'proposed', time.time()))
+                'insert into proposals(rk,title,old_rating,new_rating,note,state,ts,old_locked) '
+                'values(?,?,?,?,?,?,?,?)',
+                (rk, title, old, new, note, 'proposed', time.time(),
+                 None if old_locked is None else int(old_locked)))
             return cur.lastrowid
 
     def proposal(self, pid):
