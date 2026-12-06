@@ -1,0 +1,16 @@
+FROM python:3.14-slim
+LABEL org.opencontainers.image.title="ratingguard" \
+      org.opencontainers.image.description="Catches wrong age ratings in Plex before a kid profile shows them" \
+      org.opencontainers.image.licenses="MIT"
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DATA_DIR=/data
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin ratingguard \
+ && mkdir -p /data && chown 10001:10001 /data && chmod 700 /data
+COPY app/ /app/
+USER 10001:10001
+WORKDIR /app
+VOLUME /data
+HEALTHCHECK --interval=60s --timeout=5s --start-period=120s \
+  CMD python -c "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 300)"
+ENTRYPOINT ["python", "/app/ratingguard.py"]

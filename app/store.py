@@ -1,0 +1,123 @@
+"""SQLite state: the last rating seen per item, holds, and LLM retries."""
+import json
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+create table if not exists items (
+  rk text primary key, type text, title text, show_rk text, season integer,
+  rating text, locked integer, updated_at integer, first_seen real, last_checked real);
+create table if not exists holds (
+  id integer primary key autoincrement, title text, gate text, reason text, target text,
+  originals text, state text, ts real, chat_id integer, message_id integer, decided_by text);
+create table if not exists pending (
+  rk text primary key, due real, tries integer, last_error text, since real);
+create table if not exists meta (k text primary key, v text);
+create table if not exists proposals (
+  id integer primary key autoincrement, rk text, title text, old_rating text, new_rating text,
+  note text, state text, ts real, chat_id integer, message_id integer, decided_by text);
+"""
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        with self.lock:
+            self.db.execute('pragma journal_mode=wal')
+            self.db.executescript(SCHEMA)
+
+    def q(self, sql, *args):
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def one(self, sql, *args):
+        rows = self.q(sql, *args)
+        return rows[0] if rows else None
+
+    # ---- meta
+    def meta(self, k, default=None):
+        r = self.one('select v from meta where k=?', k)
+        return r['v'] if r else default
+
+    def set_meta(self, k, v):
+        self.q('insert into meta(k,v) values(?,?) on conflict(k) do update set v=excluded.v', k, str(v))
+
+    # ---- items
+    def item(self, rk):
+        return self.one('select * from items where rk=?', rk)
+
+    def save_item(self, it, rating, locked, checked=True):
+        now = time.time()
+        self.q("""insert into items(rk,type,title,show_rk,season,rating,locked,updated_at,first_seen,last_checked)
+                  values(?,?,?,?,?,?,?,?,?,?)
+                  on conflict(rk) do update set type=excluded.type, title=excluded.title,
+                    show_rk=excluded.show_rk, season=excluded.season, rating=excluded.rating,
+                    locked=excluded.locked, updated_at=excluded.updated_at,
+                    last_checked=coalesce(excluded.last_checked, items.last_checked)""",
+               it['ratingKey'], it['type'], display_title(it), it.get('grandparentRatingKey'),
+               it.get('parentIndex'), rating, int(locked), it.get('updatedAt') or 0, now,
+               now if checked else None)
+
+    def count_items(self):
+        return self.one('select count(*) n from items')['n']
+
+    # ---- holds
+    def add_hold(self, title, gate, reason, target, originals, state):
+        with self.lock:
+            cur = self.db.execute(
+                'insert into holds(title,gate,reason,target,originals,state,ts) values(?,?,?,?,?,?,?)',
+                (title, gate, reason, target, json.dumps(originals), state, time.time()))
+            return cur.lastrowid
+
+    def hold(self, hid):
+        return self.one('select * from holds where id=?', hid)
+
+    def set_hold(self, hid, **cols):
+        sets = ', '.join(f'{k}=?' for k in cols)
+        self.q(f'update holds set {sets} where id=?', *cols.values(), hid)
+
+    def open_holds(self):
+        return self.q("select * from holds where state='held' order by ts")
+
+    # ---- chat proposals (a rating change waiting for a tap)
+    def add_proposal(self, rk, title, old, new, note):
+        with self.lock:
+            cur = self.db.execute(
+                'insert into proposals(rk,title,old_rating,new_rating,note,state,ts) values(?,?,?,?,?,?,?)',
+                (rk, title, old, new, note, 'proposed', time.time()))
+            return cur.lastrowid
+
+    def proposal(self, pid):
+        return self.one('select * from proposals where id=?', pid)
+
+    def set_proposal(self, pid, **cols):
+        sets = ', '.join(f'{k}=?' for k in cols)
+        self.q(f'update proposals set {sets} where id=?', *cols.values(), pid)
+
+    # ---- LLM retries (fail open: the item stays visible meanwhile)
+    def add_pending(self, rk, err, delay):
+        now = time.time()
+        self.q("""insert into pending(rk,due,tries,last_error,since) values(?,?,1,?,?)
+                  on conflict(rk) do update set due=excluded.due, tries=pending.tries+1,
+                    last_error=excluded.last_error""", rk, now + delay, err, now)
+
+    def due_pending(self):
+        return [r['rk'] for r in self.q('select rk from pending where due<=?', time.time())]
+
+    def drop_pending(self, rk):
+        self.q('delete from pending where rk=?', rk)
+
+    def pending_stats(self):
+        r = self.one('select count(*) n, min(since) oldest, max(last_error) err from pending')
+        return r['n'], r['oldest'], r['err']
+
+
+def display_title(it):
+    if it.get('type') == 'episode':
+        return (f"{it.get('grandparentTitle', '?')} S{int(it.get('parentIndex') or 0):02d}"
+                f"E{int(it.get('index') or 0):02d} {it.get('title', '')}")
+    y = f" ({it['year']})" if it.get('year') else ''
+    return f"{it.get('title', '?')}{y}"

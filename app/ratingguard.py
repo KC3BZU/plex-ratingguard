@@ -1,0 +1,769 @@
+"""ratingguard: catch wrong age ratings in Plex before a kid profile shows them.
+
+Flow:
+- Plex's local event stream says which movies, shows and episodes it just added or refreshed;
+  a sweep every SWEEP_HOURS catches anything the stream missed. Items are debounced, then:
+- Gate 0, rules (free): rating loosened since last seen; looser than Sonarr/Radarr's
+  certification or Plex's upstream metadata; an episode looser than its show.
+- Gate 1, a fast Claude model (LIGHT_MODEL): new or changed titles whose rating could be too
+  permissive.
+- Gate 2, a stronger Claude model (DEEP_MODEL): titles a kid profile would see (KID_RATINGS).
+- A failed gate = hold: the stricter rating is written and locked (movies/shows also get the
+  label ratingguard-held), and Telegram (optional) asks Allow original / Keep held.
+  REPORT_ONLY=1 sends the same message without changing anything.
+- Fail open: if the LLM is unavailable, the item keeps its rating and is retried later.
+- Locked ratings are a person's decision: never touched, never checked.
+- Health for an external monitor: HEALTH_FILE (default /data/health.json).
+"""
+import datetime
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+
+import arr
+import chat
+import llm
+import plex
+import ratings
+from store import Store, display_title
+from telegram import Telegram, Redact
+
+# ---------------------------------------------------------------- config
+
+def secret(name, required=True):
+    """A credential from, in order: the env var NAME, a file named by NAME_FILE, or
+    /run/secrets/<name> (Docker/Compose secrets). Empty or missing -> None, or exit if required."""
+    val = os.environ.get(name, '').strip()
+    path = os.environ.get(name + '_FILE') or os.path.join(
+        os.environ.get('SECRETS_DIR', '/run/secrets'), name.lower())
+    if not val and os.path.isfile(path):
+        with open(path) as f:
+            val = f.read().strip()
+    if not val and required:
+        sys.exit(f'ratingguard: {name} is not set (env var {name}, {name}_FILE, or {path})')
+    return val or None
+
+
+def env_bool(k, default):
+    return os.environ.get(k, default).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+DATA = os.environ.get('DATA_DIR', '/data')
+HEALTH = os.environ.get('HEALTH_FILE', os.path.join(DATA, 'health.json'))
+HEARTBEAT = '/tmp/heartbeat'
+PLEX_URL = os.environ.get('PLEX_URL', 'http://127.0.0.1:32400')
+SONARR_URL = os.environ.get('SONARR_URL', '')   # optional; empty = skip the Sonarr comparison
+RADARR_URL = os.environ.get('RADARR_URL', '')   # optional; empty = skip the Radarr comparison
+REPORT_ONLY = env_bool('REPORT_ONLY', '1')
+KID_RATINGS = {r.strip().upper() for r in os.environ.get('KID_RATINGS', 'TV-Y,TV-G,G').split(',') if r.strip()}
+DEBOUNCE = int(os.environ.get('DEBOUNCE_SECONDS', '60'))
+SWEEP_HOURS = float(os.environ.get('SWEEP_HOURS', '6'))
+RETRY_MINUTES = int(os.environ.get('LLM_RETRY_MINUTES', '30'))
+G1_MIN_CONFIDENCE = float(os.environ.get('GATE1_MIN_CONFIDENCE', '0.6'))
+BACKFILL_BUDGET = float(os.environ.get('BACKFILL_BUDGET_USD', '4.00'))
+STREAM_GRACE = 300            # event stream down this long = unhealthy
+LABEL = 'ratingguard-held'
+ALLOWED_LABEL = 'ratingguard-allowed'   # added when a parent allows a title onto kid profiles
+PLEX_TOKEN_HELP = ('Plex token rejected (401): get a new one with '
+                   '`docker compose run --rm ratingguard plex-login` and update PLEX_TOKEN')
+
+# Telegram user IDs that get alerts and may press the buttons: "id:Name,id:Name" (name optional).
+USERS = {}
+for part in os.environ.get('TELEGRAM_ALLOWED_USERS', '').replace(' ', '').split(','):
+    if part:
+        uid, _, name = part.partition(':')
+        USERS[int(uid)] = name or uid
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+log = logging.getLogger('ratingguard')
+
+
+def audit(**rec):
+    rec = {'ts': datetime.datetime.now().astimezone().isoformat(timespec='seconds'), **rec}
+    with open(os.path.join(DATA, 'audit.jsonl'), 'a') as f:
+        f.write(json.dumps(rec) + '\n')
+    log.info('AUDIT %s', rec)
+
+
+def is_locked(it):
+    return any(f.get('name') == 'contentRating' and f.get('locked') for f in it.get('Field') or [])
+
+
+def kid_visible(rating):
+    return bool(rating) and rating.strip().upper() in KID_RATINGS
+
+
+def floor_rating(it):
+    """The least strict rating that is still outside the kid set, for when a hold has
+    nothing better to go on."""
+    return 'PG' if it['type'] == 'movie' else 'TV-PG'
+
+
+# ---------------------------------------------------------------- the guard
+
+class Guard:
+    def __init__(self):
+        self.plex = plex.Plex(PLEX_URL, secret('PLEX_TOKEN'), client_id())
+        self.sonarr = arr.Arr(SONARR_URL, secret('SONARR_API_KEY', required=bool(SONARR_URL)), 'series')
+        self.radarr = arr.Arr(RADARR_URL, secret('RADARR_API_KEY', required=bool(RADARR_URL)), 'movie')
+        self.checker = llm.Checker(secret('ANTHROPIC_API_KEY'), DATA)
+        tok = secret('TELEGRAM_BOT_TOKEN', required=False)
+        self.tg = Telegram(tok) if tok else None
+        self.store = Store(os.path.join(DATA, 'ratingguard.db'))
+        self.queue, self.qlock = {}, threading.Lock()
+        self.stop = threading.Event()
+        self.stream_ok_at = 0.0
+        self.stream_error = None
+        self.last_sweep_error = None
+        self.backfilling = False
+        self.sweeping = False
+        self.tg_error = None
+        self.kid_ratings = KID_RATINGS
+        self.chat = chat.Chat(self)
+
+    # ---- queueing
+
+    def enqueue(self, rk, delay=DEBOUNCE):
+        with self.qlock:
+            due = time.time() + delay
+            self.queue[rk] = max(self.queue.get(rk, 0), due) if delay else min(self.queue.get(rk, due), due)
+
+    def take_due(self, limit=100):
+        now = time.time()
+        with self.qlock:
+            due = sorted((t, rk) for rk, t in self.queue.items() if t <= now)[:limit]
+            due = [rk for _, rk in due]
+            for rk in due:
+                del self.queue[rk]
+        return due
+
+    # ---- event stream
+
+    def listen(self):
+        backoff = 5
+        while not self.stop.is_set():
+            try:
+                for ev in self.plex.events(self.stop):
+                    self.stream_ok_at, self.stream_error, backoff = time.time(), None, 5
+                    if ev:
+                        rk, kind = ev
+                        log.info('event %s %s', kind, rk)
+                        self.enqueue(rk)
+                self.stream_error = 'event stream closed'
+            except Exception as e:
+                self.stream_error = f'event stream: {type(e).__name__}: {e}'
+                if getattr(e, 'code', None) == 401:
+                    self.stream_error = PLEX_TOKEN_HELP
+                log.warning('%s', self.stream_error)
+            self.stop.wait(backoff)
+            backoff = min(backoff * 2, 120)
+
+    # ---- sweep (safety net, and the first-run backfill)
+
+    def sweep(self):
+        self.sweeping = True
+        try:
+            return self._sweep()
+        finally:
+            self.sweeping = False
+
+    def _sweep(self):
+        first = not self.store.meta('backfill_done')
+        if first:
+            self.backfilling = True
+            self.checker.extra_budget = BACKFILL_BUDGET
+            log.info('first run: backfill of the whole library (extra budget $%.2f)', BACKFILL_BUDGET)
+        n = 0
+        for sec, kind in self.plex.sections():
+            for type_no in ((1,) if kind == 'movie' else (2, 4)):
+                for it in self.plex.all_items(sec, type_no):
+                    old = self.store.item(it['ratingKey'])
+                    if (old is None or (it.get('updatedAt') or 0) > (old['updated_at'] or 0)
+                            or (it.get('contentRating') or None) != old['rating']):
+                        self.enqueue(it['ratingKey'], delay=0 if first else 5)
+                        n += 1
+        log.info('sweep queued %d item(s)', n)
+        return n
+
+    def probe_credentials(self):
+        """Anthropic key + Telegram token checks; a rejected credential is a named health problem."""
+        self.checker.probe()
+        if not self.tg:
+            return
+        try:
+            self.tg.call('getMe')
+            self.tg_error = None
+        except RuntimeError as e:
+            if ' 401 ' in str(e) or ' 404 ' in str(e):
+                self.tg_error = ('Telegram bot token rejected: make a new one with @BotFather and '
+                                 'update TELEGRAM_BOT_TOKEN')
+            log.warning('telegram probe: %s', e)
+
+    def sweeper(self):
+        """Credentials checked hourly; library swept every SWEEP_HOURS (10 min after a failure)."""
+        next_sweep = 0.0
+        while not self.stop.is_set():
+            self.probe_credentials()
+            if time.time() >= next_sweep:
+                try:
+                    self.sweep()
+                    self.last_sweep_error = None
+                    next_sweep = time.time() + SWEEP_HOURS * 3600
+                except Exception as e:
+                    self.last_sweep_error = f'sweep: {type(e).__name__}: {e}'
+                    if getattr(e, 'code', None) == 401:
+                        self.last_sweep_error = PLEX_TOKEN_HELP
+                    log.exception('sweep failed')
+                    next_sweep = time.time() + 600
+            self.stop.wait(min(3600, max(60, next_sweep - time.time())))
+
+    # ---- worker
+
+    def worker(self):
+        while not self.stop.is_set():
+            open(HEARTBEAT, 'w').close()
+            for rk in self.store.due_pending():
+                self.enqueue(rk, delay=0)
+            due = self.take_due()
+            if due:
+                try:
+                    self.process(due)
+                except Exception:
+                    log.exception('processing %d item(s) failed; requeued', len(due))
+                    for rk in due:
+                        self.enqueue(rk, delay=300)
+            elif self.backfilling and not self.queue and not self.sweeping:
+                self.backfilling = False
+                self.checker.extra_budget = 0
+                self.store.set_meta('backfill_done', int(time.time()))
+                log.info('backfill finished')
+                self.notify('ratingguard finished its first pass over the library. '
+                            + ('Report-only mode: nothing was changed.' if REPORT_ONLY else ''))
+            self.write_health()
+            self.stop.wait(5)
+
+    def process(self, rks):
+        shows = {}
+
+        def show_of(it):
+            srk = it.get('grandparentRatingKey')
+            if srk and srk not in shows:
+                shows[srk] = self.plex.item(srk)
+            return shows.get(srk)
+
+        llm_groups = {}   # key -> list of (item, evidence)
+        rule_groups = {}  # key -> (target, [items], [problems])
+        for rk in rks:
+            open(HEARTBEAT, 'w').close()
+            it = self.plex.item(rk)
+            if not it or it.get('type') not in ('movie', 'show', 'episode'):
+                self.store.drop_pending(rk)
+                continue
+            old = self.store.item(rk)
+            rating = it.get('contentRating') or None
+            locked = is_locked(it)
+            if locked:
+                self.store.save_item(it, rating, True)
+                self.store.drop_pending(rk)
+                continue
+            ev = self.evidence(it, show_of(it) if it['type'] == 'episode' else None)
+            problems = self.rules(it, rating, old, ev)
+            retry = self.store.one('select 1 from pending where rk=?', rk) is not None
+            changed = old is None or old['rating'] != rating
+            self.store.save_item(it, rating, False)
+            if problems:
+                target = ev['strictest'] or floor_rating(it)
+                key = (('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), target)
+                       if it['type'] == 'episode' else ('title', rk))
+                g = rule_groups.setdefault(key, (target, [], []))
+                g[1].append(it)
+                g[2].extend(x for x in problems if x not in g[2])
+                self.store.drop_pending(rk)
+                continue
+            if not (changed or retry):
+                continue
+            a = ratings.age(rating)
+            if a is None or a >= 17:
+                # Unknown ratings aren't shown to kid profiles; TV-MA/R can't be too loose.
+                self.store.drop_pending(rk)
+                continue
+            if ev.get('show_locked'):
+                self.store.drop_pending(rk)
+                continue          # approved show: no LLM check for its episodes
+            if it['type'] == 'episode':
+                if self.backfilling:
+                    continue      # first pass: episodes get the rules only; their show gets the LLM
+                key = ('ep', it.get('grandparentRatingKey'), it.get('parentIndex'), rating)
+            else:
+                key = ('title', rk)
+            llm_groups.setdefault(key, []).append((it, ev))
+
+        for target, items, problems in rule_groups.values():
+            self.hold(items, target, '; '.join(problems), 'rules')
+
+        for key, members in llm_groups.items():
+            show = show_of(members[0][0]) if key[0] == 'ep' else None
+            self.llm_check(members, show)
+
+    # ---- evidence + rules
+
+    def evidence(self, it, show):
+        ids_src = show if it['type'] == 'episode' and show else it
+        show_rating = (show or {}).get('contentRating') if it['type'] == 'episode' else None
+        if it['type'] == 'episode' and show and is_locked(show):
+            # A person set (or approved) the show's rating: that is the allow-list. Its episodes
+            # are judged against the show alone, not Sonarr or Plex's metadata service.
+            return {'arr': None, 'arr_name': 'sonarr', 'upstream': None, 'show_rating': show_rating,
+                    'strictest': show_rating if ratings.age(show_rating) is not None else None,
+                    'show_locked': True}
+        ids = arr.guid_ids(ids_src)
+        app = self.radarr if it['type'] == 'movie' else self.sonarr
+        cert = app.certification(ids)
+        up = self.plex.upstream_rating(it.get('guid'))
+        strictest = None
+        for r in (cert, up, show_rating):
+            if ratings.age(r) is not None:
+                strictest = ratings.stricter(strictest, r) if strictest else r
+        return {'arr': cert, 'arr_name': 'radarr' if it['type'] == 'movie' else 'sonarr',
+                'upstream': up, 'show_rating': show_rating, 'strictest': strictest}
+
+    def rules(self, it, rating, old, ev):
+        p = []
+        if old is not None and old['rating'] and ratings.looser(rating, old['rating']):
+            p.append(f"rating loosened from {old['rating']} to {rating}")
+        if ratings.looser(rating, ev['arr']):
+            p.append(f"{ev['arr_name'].capitalize()} says {ev['arr']}")
+        if ratings.looser(rating, ev['upstream']):
+            p.append(f"Plex's metadata service says {ev['upstream']}")
+        if ratings.looser(rating, ev['show_rating']):
+            p.append(f"the show is rated {ev['show_rating']}")
+        return p
+
+    # ---- LLM gates
+
+    def subject(self, members, show):
+        it, ev = members[0]
+        rating = it.get('contentRating')
+        srcs = {'plex': rating, ev['arr_name']: ev['arr'], 'plex_upstream': ev['upstream']}
+        def meta(x):
+            return {'title': x.get('title'), 'year': x.get('year'), 'studio': x.get('studio'),
+                    'genres': [g['tag'] for g in x.get('Genre') or []],
+                    'summary': (x.get('summary') or '')[:1500], 'tagline': x.get('tagline')}
+        if it['type'] == 'episode':
+            return {'kind': 'episodes', 'title': f"{it.get('grandparentTitle')} season {it.get('parentIndex')}",
+                    'show': {**meta(show or {}), 'show_rating': ev['show_rating']},
+                    'episodes': [{'episode': f"S{int(m.get('parentIndex') or 0):02d}E{int(m.get('index') or 0):02d}",
+                                  'title': m.get('title'), 'summary': (m.get('summary') or '')[:600]}
+                                 for m, _ in members[:25]],
+                    'plex_rating': rating, 'ratings_by_source': srcs}
+        sub = {'kind': it['type'], **meta(it), 'plex_rating': rating, 'ratings_by_source': srcs}
+        if it['type'] == 'show':
+            eps = self.plex.children(it['ratingKey'])[:15]
+            sub['sample_episodes'] = [{'title': e.get('title'), 'summary': (e.get('summary') or '')[:300]}
+                                      for e in eps]
+        return sub
+
+    def llm_check(self, members, show):
+        items = [m for m, _ in members]
+        rating = items[0].get('contentRating')
+        sub = self.subject(members, show)
+        name = sub['title']
+        try:
+            v1 = self.checker.light(sub)
+            exp = v1.get('expected_rating')
+            if (not v1.get('plausible') and ratings.looser(rating, exp)
+                    and float(v1.get('confidence') or 0) >= G1_MIN_CONFIDENCE):
+                self.hold(items, exp, f"Quick check: {v1.get('reason')} (expects {exp})", 'light')
+                return self.done(items)
+            if kid_visible(rating):
+                v2 = self.checker.deep(sub)
+                if v2['verdict'] == 'hold':
+                    tgt = v2.get('suitable_rating')
+                    if not ratings.looser(rating, tgt) or kid_visible(tgt):
+                        tgt = floor_rating(items[0])
+                    self.hold(items, tgt, f"Deep review: {v2.get('reason')}", 'deep')
+                else:
+                    audit(action='allow', gate='deep', title=name, rating=rating,
+                          reason=v2.get('reason'), items=[i['ratingKey'] for i in items])
+            self.done(items)
+        except llm.Unavailable as e:
+            log.warning('LLM unavailable for %s: %s (fail open, retry in %d min)', name, e, RETRY_MINUTES)
+            for i in items:
+                self.store.add_pending(i['ratingKey'], str(e)[:300], RETRY_MINUTES * 60)
+
+    def done(self, items):
+        for i in items:
+            self.store.drop_pending(i['ratingKey'])
+
+    # ---- holds
+
+    def hold(self, items, target, reason, gate):
+        if not kid_visible(items[0].get('contentRating')):
+            # Too loose, but no kid profile can see it either way (e.g. TV-14 that should be
+            # TV-MA): note it, change nothing, send nothing. Widen KID_RATINGS to act on these.
+            audit(action='noted', gate=gate, title=display_title(items[0]),
+                  rating=items[0].get('contentRating'), target=target, reason=reason,
+                  items=[i['ratingKey'] for i in items])
+            return
+        if not REPORT_ONLY:
+            # Skip anything a hold earlier in this batch (e.g. its show's) already locked.
+            fresh = [self.plex.item(i['ratingKey']) for i in items]
+            items = [f for f in fresh if f and not is_locked(f)]
+            if not items:
+                return
+        first = items[0]
+        title = (f"{first.get('grandparentTitle')} season {first.get('parentIndex')} "
+                 f"({len(items)} episode{'s' if len(items) != 1 else ''})"
+                 if first['type'] == 'episode' else display_title(first))
+        extra = []
+        if first['type'] == 'show':
+            # A held show takes its kid-rated episodes with it (they can surface in "recently added").
+            extra = [e for e in self.plex.children(first['ratingKey'])
+                     if not is_locked(e) and ratings.looser(e.get('contentRating'), target)]
+        originals = {i['ratingKey']: i.get('contentRating') for i in items + extra}
+        state = 'would-hold' if REPORT_ONLY else 'held'
+        if REPORT_ONLY and self.already_reported(originals, target):
+            log.info('would-hold %s already reported', title)
+            return
+        hid = self.store.add_hold(title, gate, reason, target, originals, state)
+        if not REPORT_ONLY:
+            for i in items + extra:
+                full = self.plex.item(i['ratingKey']) or i
+                self.plex.set_rating(full, target, add_label=LABEL)
+                self.store.save_item(full, target, True)
+        audit(action=state, hold=hid, gate=gate, title=title, rating=first.get('contentRating'),
+              target=target, reason=reason, items=list(originals))
+        was = first.get('contentRating')
+        if REPORT_ONLY:
+            self.notify(*self.would_hold_message(self.store.hold(hid)), hid=hid)
+        else:
+            text = (f'🛑 Held from the kids profile: {title}\n'
+                    f'Plex had it as {was}; I changed it to {target} and locked it.\nWhy: {reason}')
+            self.notify(text, [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{hid}'},
+                                {'text': '✋ Keep held', 'callback_data': f'keep:{hid}'}]], hid=hid)
+
+    def would_hold_message(self, h):
+        was = next(iter(json.loads(h['originals']).values()), None)
+        text = (f"🧪 Report-only: would hold {h['title']}\n"
+                f"Rated {was} in Plex; would change it to {h['target']}.\nWhy: {h['reason']}\n\n"
+                'Nothing was changed. Allow keeps it as is for good (locks the rating, which '
+                'ratingguard treats as your decision).')
+        return text, [[{'text': f'✅ Allow as is (lock {was})', 'callback_data': f'ok:{h["id"]}'},
+                       {'text': f"✋ Hold now ({h['target']})", 'callback_data': f'hold:{h["id"]}'}]]
+
+    def review(self, chat_id):
+        """Re-send undecided report-only findings that a kid profile can still see, with buttons."""
+        todo = []
+        for h in self.store.q("select * from holds where state='would-hold' order by ts"):
+            first = self.plex.item(next(iter(json.loads(h['originals'])), ''))
+            if first and not is_locked(first) and kid_visible(first.get('contentRating')):
+                todo.append(h)
+        if not todo:
+            return self.tg.send(chat_id, 'Nothing waiting for review.')
+        self.tg.send(chat_id, f"{len(todo)} finding{'s' if len(todo) != 1 else ''} waiting for you:")
+        failed = 0
+        for h in todo:   # one message each, so each keeps its own buttons
+            text, buttons = self.would_hold_message(h)
+            try:
+                msg = self.tg.send(chat_id, text, buttons)
+                self.store.set_hold(h['id'], chat_id=chat_id, message_id=msg['message_id'])
+            except RuntimeError as e:
+                log.warning('review: sending %s failed: %s', h['title'], e)
+                failed += 1
+        if failed:
+            self.tg.send(chat_id, f'{failed} of them failed to send (Telegram network error). '
+                                  'Send /review again for the rest.')
+
+    def proposal_message(self, p):
+        was = p['old_rating'] or 'no rating'
+        kid = ('kid profiles would see it' if kid_visible(p['new_rating'])
+               else 'kid profiles would not see it')
+        text = (f"✏️ Change {p['title']}: {was} → {p['new_rating']} (locked)\n"
+                f"{p['note']}\nIf applied, {kid}.")
+        return text, [[{'text': '✅ Apply', 'callback_data': f"apply:{p['id']}"},
+                       {'text': '✖ Skip', 'callback_data': f"skip:{p['id']}"}]]
+
+    def apply_proposal(self, p):
+        """Set and lock the rating; for a show, also episodes that would otherwise disagree."""
+        it = self.plex.item(p['rk'])
+        if not it:
+            return 0
+        new = p['new_rating']
+        loosen = ratings.looser(new, it.get('contentRating')) or ratings.age(it.get('contentRating')) is None
+        label = ALLOWED_LABEL if loosen and kid_visible(new) else None
+        self.plex.set_rating(it, new, add_label=label)
+        self.store.save_item(it, new, True)
+        n = 1
+        if it['type'] == 'show':
+            for e in self.plex.children(it['ratingKey']):
+                er = e.get('contentRating')
+                if (ratings.age(er) is None or ratings.age(er) > ratings.age(new)) if loosen \
+                        else ratings.looser(er, new):
+                    self.plex.set_rating(e, new)
+                    self.store.save_item(e, new, True)
+                    n += 1
+        return n
+
+    def already_reported(self, originals, target):
+        seen = set()
+        for h in self.store.q("select originals from holds where state='would-hold' and target=?", target):
+            for rk, orig in json.loads(h['originals']).items():
+                seen.add((rk, orig))
+        return all((rk, orig) in seen for rk, orig in originals.items())
+
+    def notify(self, text, buttons=None, hid=None):
+        if not self.tg:
+            log.info('NOTIFY %s', text.replace('\n', ' | '))
+            return
+        for uid in USERS:
+            try:
+                msg = self.tg.send(uid, text, buttons)
+                if hid:
+                    self.store.set_hold(hid, chat_id=uid, message_id=msg['message_id'])
+            except Exception as e:
+                log.warning('telegram send failed: %s', e)
+
+    def on_callback(self, cq):
+        uid = cq['from']['id']
+        who = USERS.get(uid)
+        answered = []
+
+        def answer(t):
+            # Telegram only accepts an answer within ~15 s and only once; never let it fail the action.
+            if answered:
+                return
+            answered.append(t)
+            try:
+                self.tg.call('answerCallbackQuery', callback_query_id=cq['id'], text=t)
+            except RuntimeError as e:
+                log.info('answerCallbackQuery: %s', e)
+        if not who:
+            return answer('Not allowed.')
+        kind, _, hid = (cq.get('data') or '').partition(':')
+        if kind in ('apply', 'skip'):
+            return self.on_proposal(cq, who, kind, hid, answer)
+        h = self.store.hold(int(hid)) if hid.isdigit() else None
+        if not h:
+            return answer('Unknown hold.')
+        when = datetime.datetime.now().strftime('%a %H:%M')
+        msg = cq.get('message') or {}
+        base = msg.get('text', '')
+        if kind in ('ok', 'hold'):
+            if h['state'] != 'would-hold':
+                return answer(f"Already {h['state']}.")
+            answer('Working on it…')   # a big show can take a while; the message updates when done
+            n = 0
+            for rk in json.loads(h['originals']):
+                it = self.plex.item(rk)
+                if not it or is_locked(it):
+                    continue          # someone already decided this one
+                if kind == 'ok':
+                    self.plex.set_rating(it, it.get('contentRating') or '')
+                    self.store.save_item(it, it.get('contentRating'), True)
+                else:
+                    self.plex.set_rating(it, h['target'], add_label=LABEL)
+                    self.store.save_item(it, h['target'], True)
+                n += 1
+            if kind == 'ok':
+                self.store.set_hold(h['id'], state='allowed', decided_by=who)
+                audit(action='allow-as-is', hold=h['id'], by=who, title=h['title'], items=n)
+                self.tg.edit(msg['chat']['id'], msg['message_id'],
+                             base + f'\n\n✅ Allowed as is by {who}, {when}: rating locked on {n} '
+                             'item(s). ratingguard will leave it alone, including new episodes of a show.')
+                return answer('Allowed.')
+            self.store.set_hold(h['id'], state='held', decided_by=who,
+                                chat_id=msg['chat']['id'], message_id=msg['message_id'])
+            audit(action='hold-now', hold=h['id'], by=who, title=h['title'], items=n)
+            was = next(iter(json.loads(h['originals']).values()), None)
+            self.tg.edit(msg['chat']['id'], msg['message_id'],
+                         base + f"\n\n🛑 Held by {who}, {when}: changed to {h['target']} and locked "
+                         f'on {n} item(s).',
+                         [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{h["id"]}'}]])
+            return answer('Held.')
+        if h['state'] != 'held':
+            return answer(f"Already {h['state']}.")
+        if kind == 'keep':
+            self.store.set_hold(h['id'], state='kept', decided_by=who)
+            audit(action='keep', hold=h['id'], by=who, title=h['title'])
+            self.tg.edit(msg['chat']['id'], msg['message_id'], base + f'\n\n✋ Kept held by {who}, {when}.')
+            return answer('Kept.')
+        if kind == 'allow':
+            for rk, orig in json.loads(h['originals']).items():
+                it = self.plex.item(rk)
+                if it:
+                    self.plex.set_rating(it, orig or '', remove_label=LABEL)   # stays locked
+                    self.store.save_item(it, orig, True)
+            self.store.set_hold(h['id'], state='allowed', decided_by=who)
+            audit(action='allow-original', hold=h['id'], by=who, title=h['title'])
+            self.tg.edit(msg['chat']['id'], msg['message_id'],
+                         base + f'\n\n↩️ Original rating restored (and locked) by {who}, {when}.')
+            return answer('Restored.')
+        return answer('?')
+
+    def on_proposal(self, cq, who, kind, pid, answer):
+        p = self.store.proposal(int(pid)) if pid.isdigit() else None
+        if not p:
+            return answer('Unknown change.')
+        if p['state'] != 'proposed':
+            return answer(f"Already {p['state']}.")
+        msg = cq.get('message') or {}
+        base = msg.get('text', '')
+        when = datetime.datetime.now().strftime('%a %H:%M')
+        if kind == 'skip':
+            self.store.set_proposal(p['id'], state='skipped', decided_by=who)
+            self.tg.edit(msg['chat']['id'], msg['message_id'], base + f'\n\n✖ Skipped by {who}, {when}.')
+            return answer('Skipped.')
+        answer('Working on it…')
+        n = self.apply_proposal(p)
+        self.store.set_proposal(p['id'], state='applied', decided_by=who)
+        audit(action='chat-apply', proposal=p['id'], by=who, title=p['title'],
+              rating=p['old_rating'], target=p['new_rating'], items=n)
+        self.tg.edit(msg['chat']['id'], msg['message_id'],
+                     base + f"\n\n✅ Applied by {who}, {when}: {p['new_rating']}, locked"
+                     + (f' ({n} items incl. episodes).' if n > 1 else '.'))
+
+    def status_text(self):
+        n, oldest, err = self.store.pending_stats()
+        h = self.health()
+        held = self.store.open_holds()
+        would = self.store.q("select id from holds where state='would-hold'")
+        lines = [f"ratingguard: {'OK' if h['ok'] else 'UNHEALTHY'}"
+                 f"{' (report-only)' if REPORT_ONLY else ''}",
+                 f"Items tracked: {self.store.count_items()}",
+                 f"Holds waiting for you: {len(held)}",
+                 f"Report-only findings: {len(would)} (/review)",
+                 f"LLM retries pending: {n}",
+                 f"API spend today: ${self.checker.ledger.spent_today():.3f} "
+                 f"(checks budget ${llm.DAILY_BUDGET:.2f}, chat ${self.checker.ledger.chat_spent:.3f} "
+                 f"of ${llm.CHAT_BUDGET:.2f})"]
+        lines += [f'⚠️ {p}' for p in h['problems']]
+        return '\n'.join(lines)
+
+    def telegram_loop(self):
+        offset = None
+        try:
+            self.tg.call('setMyCommands', commands=[
+                {'command': 'status', 'description': 'Health, holds, spend'},
+                {'command': 'review', 'description': 'Findings waiting for allow or hold'},
+                {'command': 'new', 'description': 'Start a fresh chat conversation'}])
+        except Exception as e:
+            log.warning('setMyCommands: %s', e)
+        while not self.stop.is_set():
+            try:
+                params = {'timeout': 50, 'allowed_updates': ['message', 'callback_query']}
+                if offset:
+                    params['offset'] = offset
+                ups = self.tg.call('getUpdates', http_timeout=70, **params)
+            except Exception as e:
+                log.warning('%s', e)
+                self.stop.wait(10)
+                continue
+            for u in ups:
+                offset = u['update_id'] + 1
+                try:
+                    if 'callback_query' in u:
+                        self.on_callback(u['callback_query'])
+                    elif 'message' in u:
+                        m = u['message']
+                        uid = (m.get('from') or {}).get('id')
+                        if uid not in USERS:
+                            log.info('IGNORED message from %s', uid)
+                            continue
+                        text = (m.get('text') or '').strip()
+                        if text.startswith('/review'):
+                            self.review(m['chat']['id'])
+                        elif text.startswith('/status') or text == '/start' or not text:
+                            self.tg.send(m['chat']['id'], self.status_text())
+                        else:
+                            # Free text: chat with Claude, off this thread so buttons keep working.
+                            threading.Thread(target=self.chat.handle, daemon=True, name='chat',
+                                             args=(m['chat']['id'], USERS[uid], text)).start()
+                except Exception:
+                    log.exception('update failed')
+
+    # ---- health (for an external monitor; also shown by /status)
+
+    def health(self):
+        problems = []
+        now = time.time()
+        if now - self.stream_ok_at > STREAM_GRACE:
+            problems.append(self.stream_error or 'Plex event stream not connected')
+        if self.last_sweep_error:
+            problems.append(self.last_sweep_error)
+        if self.checker.auth_error:
+            problems.append(self.checker.auth_error)
+        if self.tg_error:
+            problems.append(self.tg_error)
+        n, oldest, err = self.store.pending_stats()
+        if n and oldest and now - oldest > 3600:
+            problems.append(f'LLM checks failing for {n} item(s): {err}')
+        return {'ok': not problems, 'problems': problems}
+
+    def write_health(self):
+        h = self.health()
+        prev = getattr(self, '_unhealthy_since', None)
+        self._unhealthy_since = None if h['ok'] else (prev or time.time())
+        rec = {'ts': time.time(), **h, 'unhealthy_since': self._unhealthy_since,
+               'report_only': REPORT_ONLY, 'open_holds': len(self.store.open_holds()),
+               'spent_today_usd': round(self.checker.ledger.spent_today(), 4)}
+        tmp = HEALTH + '.tmp'
+        try:
+            with open(tmp, 'w') as f:
+                json.dump(rec, f)
+            os.replace(tmp, HEALTH)
+        except OSError as e:
+            log.warning('health write: %s', e)
+
+    def run(self):
+        if self.tg and not USERS:
+            log.warning('TELEGRAM_BOT_TOKEN is set but TELEGRAM_ALLOWED_USERS is empty: '
+                        'nobody gets alerts or can use the bot')
+        log.info('ratingguard starting: report_only=%s kid_ratings=%s light=%s deep=%s budget=$%.2f/day users=%s',
+                 REPORT_ONLY, sorted(KID_RATINGS), llm.LIGHT_MODEL, llm.DEEP_MODEL, llm.DAILY_BUDGET,
+                 ', '.join(USERS.values()) or 'NONE')
+        self.stream_ok_at = time.time()   # grace period at start
+        for target in (self.listen, self.sweeper) + ((self.telegram_loop,) if self.tg else ()):
+            threading.Thread(target=target, daemon=True, name=target.__name__).start()
+        self.worker()
+
+
+def client_id():
+    """Plex device identity: PLEX_CLIENT_ID, else one made up once and kept in DATA_DIR."""
+    cid = os.environ.get('PLEX_CLIENT_ID', '').strip()
+    if cid:
+        return cid
+    path = os.path.join(DATA, 'plex_client_id')
+    try:
+        with open(path) as f:
+            cid = f.read().strip()
+    except FileNotFoundError:
+        pass
+    if not cid:
+        cid = 'ratingguard-' + uuid.uuid4().hex[:12]
+        with open(path, 'w') as f:
+            f.write(cid)
+    return cid
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    if sys.argv[1:] == ['plex-login']:
+        # Signs in a new Plex device called "ratingguard" (revocable on its own under Plex >
+        # Settings > Authorized Devices) and prints its token.
+        print(plex.pin_login(client_id()))
+        return
+    if sys.argv[1:]:
+        sys.exit('usage: ratingguard.py [plex-login]')
+    for h in logging.getLogger().handlers:
+        h.addFilter(Redact([secret(n, required=False) for n in
+                            ('TELEGRAM_BOT_TOKEN', 'PLEX_TOKEN', 'ANTHROPIC_API_KEY',
+                             'SONARR_API_KEY', 'RADARR_API_KEY')]))
+    Guard().run()
+
+
+if __name__ == '__main__':
+    main()
