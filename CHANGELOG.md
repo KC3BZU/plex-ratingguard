@@ -5,6 +5,12 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
 ## Unreleased
 
+- Telegram bot answers only in private chats: messages and button taps from groups are
+  ignored, even from a user on `TELEGRAM_ALLOWED_USERS` (#5).
+- `usage.jsonl` no longer stores chat text: chat records carry a random request id instead.
+  Records older than `USAGE_KEEP_DAYS` (default 90) are pruned at startup and at midnight,
+  which also strips chat text written by earlier versions (#6).
+- README: what `audit.jsonl`, `usage.jsonl` and the database store.
 - Holds only ever hide a title and tighten its rating. Every hold target (rules, quick and
   deep model checks, *Hold now*) goes through one check: a rating of the item's own system
   (film or TV), stricter than its current rating and outside `KID_RATINGS`, rechecked per item

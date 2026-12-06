@@ -799,7 +799,16 @@ class Guard:
         return '\n'.join(lines)
 
     def telegram_loop(self):
+        # The bot only answers allowlisted users in their private chat with it: replies, chat
+        # history and buttons never land in a group, even one an allowlisted user is in.
         offset = None
+        ignored_at = {}   # chat id -> last time an ignored update was logged (rate limit)
+
+        def ignore(what, where, uid):
+            cid = where.get('id')
+            if time.time() - ignored_at.get(cid, 0) > 300:
+                ignored_at[cid] = time.time()
+                log.info('IGNORED %s from %s in %s chat %s', what, uid, where.get('type'), cid)
         try:
             self.tg.call('setMyCommands', commands=[
                 {'command': 'status', 'description': 'Health, holds, spend'},
@@ -821,12 +830,18 @@ class Guard:
                 offset = u['update_id'] + 1
                 try:
                     if 'callback_query' in u:
-                        self.on_callback(u['callback_query'])
+                        cq = u['callback_query']
+                        where = (cq.get('message') or {}).get('chat')
+                        if where and where.get('type') != 'private':
+                            ignore('button', where, cq['from']['id'])
+                            continue
+                        self.on_callback(cq)
                     elif 'message' in u:
                         m = u['message']
                         uid = (m.get('from') or {}).get('id')
-                        if uid not in USERS:
-                            log.info('IGNORED message from %s', uid)
+                        where = m.get('chat') or {}
+                        if uid not in USERS or where.get('type') != 'private':
+                            ignore('message', where, uid)
                             continue
                         text = (m.get('text') or '').strip()
                         if text.startswith('/review'):

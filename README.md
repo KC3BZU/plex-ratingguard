@@ -66,7 +66,8 @@ How the screening behaves:
 ## The Telegram bot
 
 The bot is where you live with ratingguard day to day. Only the Telegram users you list can
-use it.
+use it, and only in a private chat with the bot: messages and button taps in groups are
+ignored, even from a listed user, so replies and chat history never reach anyone else.
 
 <table>
 <tr>
@@ -118,7 +119,9 @@ can't approve, undo or chat from your phone.
 - Recommended: a Telegram bot (from [@BotFather](https://t.me/BotFather)). Give it the
   [logo](https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/assets/ratingguard-logo.png)
   with BotFather's `/setuserpic` if you like. To find your numeric user ID for
-  `TELEGRAM_ALLOWED_USERS`, message [@userinfobot](https://t.me/userinfobot).
+  `TELEGRAM_ALLOWED_USERS`, message [@userinfobot](https://t.me/userinfobot). Each listed
+  user talks to the bot in a private chat (open it and press Start); the bot does not answer
+  in groups.
 - Optional: Sonarr and/or Radarr.
 - Docker on amd64 or arm64.
 
@@ -290,6 +293,7 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
 | `CHAT_IDLE_MINUTES` | `30` | Chat forgets the conversation after this long. |
+| `USAGE_KEEP_DAYS` | `90` | Days of `usage.jsonl` records to keep. |
 | `GATE1_MIN_CONFIDENCE` | `0.6` | Quick-check confidence needed to hold. |
 | `SWEEP_HOURS` | `6` | Full-library safety-net sweep; Plex's event stream does the real work. |
 | `DEBOUNCE_SECONDS` | `60` | Wait after an event before checking. |
@@ -310,7 +314,21 @@ spend limit there too.
   Items whose rating someone changed after the hold are left as they are.
 - Titles a parent allows onto kid profiles through chat get the label `ratingguard-allowed`.
 
-Everything ratingguard does is written to `/data/audit.jsonl`; model spend to `/data/usage.jsonl`.
+## What ratingguard stores
+
+Everything is in the `/data` volume:
+
+- `audit.jsonl`: one line per finding, hold or decision (deep-check pass, hold, allow, chat
+  apply): time, title and Plex ids, ratings, the check's reason, and the name (from
+  `TELEGRAM_ALLOWED_USERS`) of whoever tapped a button. It is the record of what changed in
+  Plex, so ratingguard keeps it until you delete or rotate it yourself; it holds no chat text.
+- `usage.jsonl`: one line per model call, for the daily spend caps: time, day, check
+  (`light`, `deep` or `chat`), model, token counts and estimated cost. Automatic checks also
+  record the title they checked. Chat records hold only a random request id, never what you
+  wrote. Lines older than `USAGE_KEEP_DAYS` (default 90) are removed at startup and at
+  midnight.
+- `ratingguard.db`: titles seen, holds and proposed changes. Chat conversations are kept in
+  memory only and are dropped after `CHAT_IDLE_MINUTES` or a restart.
 
 ## Notes
 
