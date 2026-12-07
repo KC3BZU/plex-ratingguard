@@ -190,6 +190,14 @@ class Guard:
         self.plex = plex.Plex(PLEX_URL, secret('PLEX_TOKEN'), client_id())
         self.sonarr = arr.Arr(SONARR_URL, secret('SONARR_API_KEY', required=bool(SONARR_URL)), 'series')
         self.radarr = arr.Arr(RADARR_URL, secret('RADARR_API_KEY', required=bool(RADARR_URL)), 'movie')
+        try:
+            missing = llm.unpriced([llm.LIGHT_MODEL, llm.DEEP_MODEL, chat.CHAT_MODEL])
+        except ValueError as e:   # a malformed MODEL_PRICES
+            sys.exit(f'ratingguard: {e}')
+        if missing:
+            sys.exit(f"ratingguard: no price for {', '.join(missing)}, so the daily budgets can't "
+                     'be enforced. Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per '
+                     'million input/output tokens).')
         self.checker = llm.Checker(secret('ANTHROPIC_API_KEY'), DATA)
         tok = secret('TELEGRAM_BOT_TOKEN', required=False)
         self.tg = Telegram(tok) if tok else None
@@ -1034,6 +1042,9 @@ class Guard:
         lines = [f"Budget for {b['day']} (resets at midnight):",
                  line('Checks', b['checks_spent'], b['checks_budget'], b['checks_topup']),
                  line('Chat', b['chat_spent'], b['chat_budget'], b['chat_topup'])]
+        if b['by_model']:
+            lines.append('By model: ' + ', '.join(
+                f'{m} ${usd:.3f}' for m, usd in sorted(b['by_model'].items(), key=lambda kv: -kv[1])))
         if self.backfilling and self.checker.extra_budget:
             lines.append(f'First-pass allowance on top: ${self.checker.extra_budget:.2f}')
         lines.append('Kid-visible items waiting because the budget is spent: '

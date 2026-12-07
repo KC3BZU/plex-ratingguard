@@ -465,7 +465,7 @@ def test_policy_change_rescreens_kid_visible_when_touched(mk, monkeypatch):
     assert len(g.checker.light_calls) == 2
     plex = g.plex
     g.store.db.close()
-    monkeypatch.setenv('DEEP_MODEL', 'some-other-model')
+    monkeypatch.setenv('DEEP_MODEL', 'claude-sonnet-5-5')
     rg, g = mk([])                                                 # restarted with a new setting
     g.plex, g.checker = plex, Counting()
     assert g.queue == {}                                           # no library-wide rescreen

@@ -12,6 +12,14 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   hold a title: verdict value, a rating string, confidence between 0 and 1, and a non-empty
   reason, which is cut to 1,000 characters. A malformed answer is treated like an API error:
   fail open and retry later (#14).
+- Spend is now metered per billed attempt at the rate of the model that ran it. Before, a deep
+  check rescued by server-side fallback was priced as one call at the configured model's rate,
+  and the declined attempt was not counted. Prices now cover every current Claude model,
+  including per-model cache-read rates and Claude Haiku 5.5's long-prompt rate (#15).
+- New `MODEL_PRICES` setting for models outside the built-in table. A configured model with no
+  price stops startup with a message, since its budget couldn't be enforced (#15).
+- `/budget` shows today's spend by model, and `usage.jsonl` records the provider, the model that
+  ran and, after a fallback, the model that was requested (#15).
 - Chat rejects tool arguments that aren't a JSON object, and its "couldn't reach" message no
   longer names Claude.
 
