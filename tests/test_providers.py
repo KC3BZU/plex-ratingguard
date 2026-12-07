@@ -327,3 +327,9 @@ def test_chat_provider_error_ends_turn(llm):
     g = FakeGuard(llm, FakeClient(api_error(anthropic.InternalServerError, 529)))
     chat.Chat(g).handle(1, 'Sam', 'hello')
     assert len(g.sent) == 1 and 'InternalServerError' in g.sent[0]
+
+
+def test_non_sdk_errors_are_not_disguised():
+    p = providers.AnthropicProvider(None, client=FakeClient(RuntimeError('a bug')))
+    with pytest.raises(RuntimeError):
+        p.turn(model='m', system='s', messages=[{'role': 'user', 'text': 'hi'}], max_tokens=10)

@@ -109,6 +109,7 @@ class Caps:
 _STOP = {'end_turn': 'end', 'stop_sequence': 'end', 'tool_use': 'tool_calls',
          'max_tokens': 'max_tokens', 'model_context_window_exceeded': 'max_tokens',
          'refusal': 'refusal', 'pause_turn': 'pause'}
+_API_ERRORS = (anthropic.APIError,) if anthropic else ()
 FALLBACK_BETA = 'server-side-fallback-2026-07-01'
 WEB_SEARCH_TOOL = 'web_search_20260209'
 
@@ -192,7 +193,7 @@ class AnthropicProvider:
                 resp = self.client.beta.messages.create(betas=betas, **kw)
             else:
                 resp = self.client.messages.create(**kw)
-        except Exception as e:
+        except _API_ERRORS as e:
             raise self.error(e) from None
         return self.normalize(resp, model)
 
@@ -227,10 +228,9 @@ class AnthropicProvider:
 
     @staticmethod
     def error(e):
+        """An SDK error as a ProviderError. Anything else (a bug here) is not caught."""
         name, code = type(e).__name__, getattr(e, 'status_code', None)
         msg = f'{name}: {str(e)[:200]}'
-        if anthropic is None or not isinstance(e, anthropic.APIError):
-            return ProviderError('unavailable', msg, name, code)
         if isinstance(e, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
             kind = 'auth'
         elif isinstance(e, anthropic.RateLimitError):
@@ -246,6 +246,6 @@ class AnthropicProvider:
         """A free auth check (Models API, no tokens)."""
         try:
             self.client.models.retrieve(model)
-        except Exception as e:
+        except _API_ERRORS as e:
             raise self.error(e) from None
 
