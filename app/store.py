@@ -8,7 +8,8 @@ SCHEMA = """
 create table if not exists items (
   rk text primary key, type text, title text, show_rk text, season integer,
   rating text, locked integer, updated_at integer, first_seen real, last_checked real,
-  screened text, coverage text);
+  screened text, coverage text,
+  inputs text, policy text);
 create table if not exists holds (
   id integer primary key autoincrement, title text, gate text, reason text, target text,
   originals text, state text, ts real, chat_id integer, message_id integer, decided_by text);
@@ -24,7 +25,8 @@ create table if not exists proposals (
   old_locked integer);
 """
 # Columns added after a release: (table, column, type). Added to existing databases at start.
-MIGRATIONS = [('proposals', 'old_locked', 'integer')]
+MIGRATIONS = [('proposals', 'old_locked', 'integer'),
+              ('items', 'inputs', 'text'), ('items', 'policy', 'text')]
 
 
 class Store:
@@ -85,8 +87,14 @@ class Store:
     # as an item is seen; `screened`/`coverage` only move when its review finished. An item
     # whose screened rating isn't its observed one (or has no coverage) still owes a review,
     # so a crash between the two can't skip it.
-    def mark_screened(self, rk, rating, coverage):
-        self.q('update items set screened=?, coverage=? where rk=?', rating, coverage, rk)
+    # inputs/policy: fingerprints of what the review saw and the settings it ran under (see
+    # Guard.fingerprint). None keeps the stored ones.
+    def mark_screened(self, rk, rating, coverage, inputs=None, policy=None):
+        self.q('update items set screened=?, coverage=?, inputs=coalesce(?, inputs), '
+               'policy=coalesce(?, policy) where rk=?', rating, coverage, inputs, policy, rk)
+
+    def set_fingerprint(self, rk, inputs, policy):
+        self.q('update items set inputs=?, policy=? where rk=?', inputs, policy, rk)
 
     def coverage_counts(self):
         return {r['coverage']: r['n'] for r in self.q('select coverage, count(*) n from items group by coverage')}

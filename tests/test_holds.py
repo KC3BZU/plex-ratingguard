@@ -385,3 +385,117 @@ def test_hold_items_table_added_to_old_db(tmp_path):
     db.close()
     s = store.Store(path)
     assert s.hold(1)['state'] == 'held' and s.pending_hold_rks() == []
+
+
+# ---------------------------------------------------------------- #11 rescreen on input change
+
+class Counting:
+    def __init__(self):
+        self.light_calls, self.deep_calls = [], 0
+
+    def light(self, sub):
+        self.light_calls.append(sub)
+        return {'plausible': True}
+
+    def deep(self, sub):
+        self.deep_calls += 1
+        return {'verdict': 'allow', 'reason': 'fine'}
+
+
+def screened(mk, items, upstream=None):
+    rg, g = mk(items, upstream=upstream)
+    g.checker = Counting()
+    g.process([i['ratingKey'] for i in items])
+    return rg, g
+
+
+def touch(g, rk, **changes):
+    g.plex.items[rk].update(changes)
+    g.plex.items[rk]['updatedAt'] = g.plex.items[rk].get('updatedAt', 0) + 1
+    g.process([rk])
+
+
+def test_summary_change_same_rating_rescreens(mk):
+    rg, g = screened(mk, [movie('1', 'G', summary='A gentle film.')])
+    assert len(g.checker.light_calls) == 1 and g.checker.deep_calls == 1
+    touch(g, '1', summary='Now with a graphic war scene.')
+    assert len(g.checker.light_calls) == 2 and g.checker.deep_calls == 2
+    assert 'graphic' in g.checker.light_calls[-1]['summary']
+    touch(g, '1')                                                  # nothing new since
+    assert len(g.checker.light_calls) == 2
+
+
+def test_unchanged_inputs_not_rescreened(mk):
+    rg, g = screened(mk, [show('1', 'TV-Y', summary='s'), episode('11', '1', 'TV-Y', summary='e')])
+    n = len(g.checker.light_calls)
+    touch(g, '1')                                                  # Plex refresh, same metadata
+    touch(g, '11')
+    assert len(g.checker.light_calls) == n
+
+
+def test_episode_summary_change_rescreens_episode(mk):
+    rg, g = screened(mk, [show('1', 'TV-Y'), episode('11', '1', 'TV-Y', summary='calm')])
+    n = len(g.checker.light_calls)
+    touch(g, '11', summary='scary')
+    assert len(g.checker.light_calls) == n + 1
+    assert g.checker.light_calls[-1]['episodes'][0]['summary'] == 'scary'
+
+
+def test_locked_item_not_rescreened(mk):
+    rg, g = screened(mk, [movie('1', 'G', summary='a')])
+    lock(g.plex.items['1'])
+    touch(g, '1', summary='b')
+    assert len(g.checker.light_calls) == 1 and g.plex.writes == []
+
+
+def test_evidence_change_rescreens_but_outage_does_not(mk):
+    rg, g = screened(mk, [movie('1', 'PG-13')], upstream={'plex://movie/1': 'PG-13'})
+    assert len(g.checker.light_calls) == 1
+    g.plex.upstream = {}                                           # metadata service unreachable
+    touch(g, '1')
+    assert len(g.checker.light_calls) == 1
+    g.plex.upstream = {'plex://movie/1': 'PG'}                     # evidence really changed
+    touch(g, '1')
+    assert len(g.checker.light_calls) == 2
+
+
+def test_policy_change_rescreens_kid_visible_when_touched(mk, monkeypatch):
+    items = [movie('1', 'G'), movie('2', 'PG-13')]
+    rg, g = screened(mk, items)
+    assert len(g.checker.light_calls) == 2
+    plex = g.plex
+    g.store.db.close()
+    monkeypatch.setenv('DEEP_MODEL', 'some-other-model')
+    rg, g = mk([])                                                 # restarted with a new setting
+    g.plex, g.checker = plex, Counting()
+    assert g.queue == {}                                           # no library-wide rescreen
+    touch(g, '2')                                                  # kids can't see it: no review
+    assert g.checker.light_calls == []
+    touch(g, '1')
+    assert len(g.checker.light_calls) == 1 and g.checker.deep_calls == 1
+    touch(g, '1')                                                  # reviewed under the new policy
+    assert len(g.checker.light_calls) == 1
+
+
+def test_items_screened_before_fingerprints_get_a_baseline(mk):
+    rg, g = screened(mk, [movie('1', 'G', summary='a')])
+    g.store.q('update items set inputs=null, policy=null')         # as after the upgrade
+    touch(g, '1')
+    assert len(g.checker.light_calls) == 1                         # no review just for upgrading
+    assert g.store.item('1')['inputs'] is not None
+    touch(g, '1', summary='b')
+    assert len(g.checker.light_calls) == 2
+
+
+def test_fingerprint_columns_added_to_old_db(tmp_path):
+    import store
+    path = str(tmp_path / 'old.db')
+    db = sqlite3.connect(path)
+    db.executescript(store.SCHEMA.replace(',\n  inputs text, policy text', ''))
+    db.execute("insert into items(rk, rating, screened, coverage) values ('a', 'G', 'G', 'full')")
+    db.commit()
+    db.close()
+    s = store.Store(path)
+    row = s.item('a')
+    assert row['inputs'] is None and row['coverage'] == 'full'
+    store.Store(path)
