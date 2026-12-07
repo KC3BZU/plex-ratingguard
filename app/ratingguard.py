@@ -1,8 +1,12 @@
-"""ratingguard: catch wrong age ratings in Plex before a kid profile shows them.
+"""ratingguard: screen Plex age ratings after each add or refresh, and hold the wrong ones.
+
+Post-update screening, not a gate: a title Plex adds or re-rates is visible to kid profiles
+with its new rating during the debounce, the checks, and any fail-open retry.
 
 Flow:
 - Plex's local event stream says which movies, shows and episodes it just added or refreshed;
-  a sweep every SWEEP_HOURS catches anything the stream missed. Items are debounced, then:
+  a sweep every SWEEP_HOURS catches anything the stream missed. Items are debounced
+  (DEBOUNCE_SECONDS), then:
 - Gate 0, rules (free): rating loosened since last seen; looser than Sonarr/Radarr's
   certification or Plex's upstream metadata; an episode looser than its show.
 - Gate 1, a fast Claude model (LIGHT_MODEL): new or changed titles whose rating could be too
@@ -11,7 +15,8 @@ Flow:
 - A failed gate = hold: the stricter rating is written and locked (movies/shows also get the
   label ratingguard-held), and Telegram (optional) asks Allow original / Keep held.
   REPORT_ONLY=1 sends the same message without changing anything.
-- Fail open: if the LLM is unavailable, the item keeps its rating and is retried later.
+- Fail open: if the LLM is unavailable or the budget is spent, the item keeps its rating and is
+  retried later; health's `screening` block shows what is waiting and why.
 - Locked ratings are a person's decision: never touched, never checked.
 - Health for an external monitor: HEALTH_FILE (default /data/health.json).
 """
@@ -65,6 +70,9 @@ SWEEP_HOURS = float(os.environ.get('SWEEP_HOURS', '6'))
 RETRY_MINUTES = int(os.environ.get('LLM_RETRY_MINUTES', '30'))
 G1_MIN_CONFIDENCE = float(os.environ.get('GATE1_MIN_CONFIDENCE', '0.6'))
 BACKFILL_BUDGET = float(os.environ.get('BACKFILL_BUDGET_USD', '4.00'))
+# Kid-visible items waiting longer than this for a verdict = screening 'degraded' in health.
+SCREENING_DEGRADED_MINUTES = float(os.environ.get('SCREENING_DEGRADED_MINUTES', '15'))
+STRAY_RECHECK = 300           # first pass: how often to requeue reviews nothing else will retry
 EPISODE_BATCH = 25            # episodes per LLM review; every one is in the prompt
 STREAM_GRACE = 300            # event stream down this long = unhealthy
 LABEL = 'ratingguard-held'
@@ -213,8 +221,9 @@ class Guard:
         first = not self.store.meta('backfill_done')
         if first:
             self.backfilling = True
-            self.checker.extra_budget = BACKFILL_BUDGET
-            log.info('first run: backfill of the whole library (extra budget $%.2f)', BACKFILL_BUDGET)
+            used = self.sync_allowance()
+            log.info('first pass over the whole library (one-time allowance $%.2f, $%.2f used)',
+                     BACKFILL_BUDGET, used)
         n = 0
         for sec, kind in self.plex.sections():
             for type_no in ((1,) if kind == 'movie' else (2, 4)):
@@ -275,15 +284,65 @@ class Guard:
                     log.exception('processing %d item(s) failed; requeued', len(due))
                     for rk in due:
                         self.enqueue(rk, delay=300)
+                if self.backfilling:
+                    self.sync_allowance()
             elif self.backfilling and not self.queue and not self.sweeping:
-                self.backfilling = False
-                self.checker.extra_budget = 0
-                self.store.set_meta('backfill_done', int(time.time()))
-                log.info('backfill finished')
-                self.notify('ratingguard finished its first pass over the library. '
-                            + ('Report-only mode: nothing was changed.' if REPORT_ONLY else ''))
+                self.finish_first_pass()
             self.write_health()
             self.stop.wait(5)
+
+    # ---- the first pass (#9)
+
+    def sync_allowance(self):
+        """The first pass may spend BACKFILL_BUDGET_USD on top of the daily budget, once. What it
+        has used (check spend over the daily budget, per day) is kept in meta, so neither a
+        restart nor a new day grants it again. Sets checker.extra_budget; returns USD used."""
+        try:
+            rec = json.loads(self.store.meta('backfill_allowance') or '{}')
+        except ValueError:
+            rec = {}
+        left = self.checker.ledger.remaining()   # rolls the ledger over to today first
+        day = self.checker.ledger.today
+        used, today = float(rec.get('used', 0)), float(rec.get('today', 0))
+        if rec.get('day') != day:
+            used, today = used + today, 0.0
+        today = max(today, -left, 0.0)
+        new = {'used': round(used, 6), 'day': day, 'today': round(today, 6)}
+        if new != rec:
+            self.store.set_meta('backfill_allowance', json.dumps(new))
+        self.checker.extra_budget = max(0.0, BACKFILL_BUDGET - used) if self.backfilling else 0.0
+        return used + today
+
+    def finish_first_pass(self):
+        """Called when the queue is empty and no sweep is running. The pass ends only when no
+        review is outstanding in the database: a retry (provider error, spent budget) or a
+        review that didn't finish. Reviews nothing else will retry are requeued now and then."""
+        waiting = self.store.unverdicted()
+        if not waiting:
+            self.sync_allowance()
+            self.backfilling = False
+            self.checker.extra_budget = 0
+            self.store.set_meta('backfill_done', int(time.time()))
+            log.info('first pass finished')
+            self.notify('ratingguard finished its first pass over the library. '
+                        + ('Report-only mode: nothing was changed.' if REPORT_ONLY else ''))
+            return True
+        now = time.time()
+        if now - getattr(self, '_strays_at', 0) >= STRAY_RECHECK:
+            self._strays_at = now
+            for r in waiting:
+                if r['retrying']:
+                    continue          # comes back when its retry is due
+                try:
+                    it = self.plex.item(r['rk'])
+                except Exception as e:
+                    log.warning('first pass: checking %s: %s', r['rk'], e)
+                    break
+                if it is None:
+                    self.store.forget_item(r['rk'])
+                else:
+                    self.enqueue(r['rk'], delay=0)
+        return False
 
     def process(self, rks):
         self.resume_holds()
@@ -861,7 +920,9 @@ class Guard:
         h = self.health()
         held = self.store.open_holds()
         would = self.store.q("select id from holds where state='would-hold'")
+        sc, fp = h['screening'], h['first_pass']
         lines = [f"ratingguard: {'OK' if h['ok'] else 'UNHEALTHY'}"
+                 f"{', screening delayed' if sc['state'] == 'degraded' else ''}"
                  f"{' (report-only)' if REPORT_ONLY else ''}",
                  f"Items tracked: {self.store.count_items()}",
                  f"Holds waiting for you: {len(held)}",
@@ -872,6 +933,22 @@ class Guard:
                  f"API spend today: ${self.checker.ledger.spent_today():.3f} "
                  f"(checks budget ${llm.DAILY_BUDGET:.2f}, chat ${self.checker.ledger.chat_spent:.3f} "
                  f"of ${llm.CHAT_BUDGET:.2f})"]
+        if sc['waiting']:
+            why = ', '.join(f'{k} {v}' for k, v in sorted(sc['by_reason'].items()))
+            lines.append(f"{'⏳ ' if sc['state'] == 'degraded' else ''}Kid-visible items waiting for a "
+                         f"verdict (still visible meanwhile): {sc['waiting']}, oldest "
+                         f"{ago(sc['oldest_seconds'])} ({why})"
+                         + (f"\n  last error: {sc['detail'][:150]}" if sc['detail'] else ''))
+        else:
+            lines.append('Kid-visible items waiting for a verdict: 0')
+        if fp['state'] == 'done':
+            lines.append('First pass: finished '
+                         + datetime.datetime.fromtimestamp(fp['finished_at']).strftime('%Y-%m-%d'))
+        else:
+            lines.append(f"First pass: {fp['state']}, {fp['completed']} checked, {fp['deferred']} "
+                         f"deferred, {fp['outstanding']} outstanding, {fp['queued']} queued "
+                         f"(one-time allowance ${fp['allowance_used_usd']:.2f} of "
+                         f"${fp['allowance_usd']:.2f} used)")
         lines += [f'⚠️ {p}' for p in h['problems']]
         return '\n'.join(lines)
 
@@ -952,7 +1029,51 @@ class Guard:
         if found:
             problems.append(f"{len(found)} kid-visible title(s) need a rating set by hand (no rating "
                             f"outside KID_RATINGS fits): {', '.join(h['title'] for h in found[:5])}")
-        return {'ok': not problems, 'problems': problems}
+        # `ok` and `problems` are unchanged by the blocks below: a slow verdict only becomes a
+        # problem through the hour-old retry rule above, so watchers of `ok` stay quiet through
+        # normal debounce and short outages. `screening.state` says 'degraded' sooner.
+        waiting = self.store.unverdicted()
+        return {'ok': not problems, 'problems': problems,
+                'screening': self.screening(waiting, now),
+                'first_pass': self.first_pass(waiting)}
+
+    def screening(self, waiting, now):
+        """Kid-visible items (by the rating Plex last showed) still waiting for a verdict,
+        and why. They stay visible meanwhile (fail open)."""
+        rows = [r for r in waiting if kid_visible(r['rating'])]
+        by_reason, oldest = {}, None
+        for r in rows:
+            if r['retrying']:
+                why = 'budget spent' if 'budget' in (r['err'] or '') else 'provider error'
+            else:
+                why = 'queued' if r['rk'] in self.queue else 'awaiting recheck'
+            by_reason[why] = by_reason.get(why, 0) + 1
+            if oldest is None or (r['since'] or now) < (oldest['since'] or now):
+                oldest = {**dict(r), 'why': why}
+        age = int(now - (oldest['since'] or now)) if oldest else None
+        state = ('ok' if not rows else
+                 'degraded' if age >= SCREENING_DEGRADED_MINUTES * 60 else 'pending')
+        return {'state': state, 'waiting': len(rows), 'oldest_seconds': age,
+                'reason': oldest['why'] if oldest else None,
+                'detail': (oldest['err'] or None) if oldest else None,
+                'by_reason': by_reason, 'queued': len(self.queue),
+                'degraded_after_minutes': SCREENING_DEGRADED_MINUTES}
+
+    def first_pass(self, waiting):
+        done_at = self.store.meta('backfill_done')
+        try:
+            rec = json.loads(self.store.meta('backfill_allowance') or '{}')
+        except ValueError:
+            rec = {}
+        used = float(rec.get('used', 0)) + float(rec.get('today', 0))
+        fp = {'state': 'done' if done_at else 'running' if self.backfilling else 'not started',
+              'finished_at': int(done_at) if done_at else None,
+              'allowance_usd': BACKFILL_BUDGET, 'allowance_used_usd': round(used, 4)}
+        if not done_at:
+            fp.update(completed=max(0, self.store.count_items() - len(waiting)),
+                      deferred=sum(1 for r in waiting if r['retrying']),
+                      outstanding=len(waiting), queued=len(self.queue))
+        return fp
 
     def write_health(self):
         h = self.health()
@@ -980,6 +1101,11 @@ class Guard:
         for target in (self.listen, self.sweeper) + ((self.telegram_loop,) if self.tg else ()):
             threading.Thread(target=target, daemon=True, name=target.__name__).start()
         self.worker()
+
+
+def ago(seconds):
+    m = int(seconds or 0) // 60
+    return f'{m} min' if m < 120 else f'{m // 60} h {m % 60} min'
 
 
 def client_id():
