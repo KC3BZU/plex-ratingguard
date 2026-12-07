@@ -34,7 +34,8 @@ def test_looser_and_stricter():
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     for k in list(os.environ):
-        if k.startswith(('PLEX_', 'TELEGRAM_', 'ANTHROPIC_', 'SONARR_', 'RADARR_', 'KID_')):
+        if k.startswith(('PLEX_', 'TELEGRAM_', 'ANTHROPIC_', 'SONARR_', 'RADARR_', 'KID_',
+                         'LLM_', 'OPENAI_', 'AWS_', 'LIGHT_', 'DEEP_', 'CHAT_', 'ALLOW_MIXED')):
             monkeypatch.delenv(k)
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     monkeypatch.setenv('SECRETS_DIR', str(tmp_path / 'secrets'))

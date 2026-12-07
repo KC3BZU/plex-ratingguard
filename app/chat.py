@@ -119,6 +119,7 @@ class Chat:
         msgs.append({'role': 'user', 'text': text})
         request = secrets.token_hex(4)   # ties this question's model steps together in usage.jsonl
         ledger = self.g.checker.ledger
+        provider = self.g.checker.roles['chat']
         system = SYSTEM.format(kid=', '.join(sorted(self.g.kid_ratings)),
                                ages=os.environ.get('KID_AGES', '3 to 7'))
         for _ in range(MAX_STEPS):
@@ -127,11 +128,11 @@ class Chat:
                 return self.g.chat_budget_spent(chat_id)
             self._typing(chat_id)
             try:
-                turn = self.g.checker.provider.turn(
+                turn = provider.turn(
                     model=CHAT_MODEL, max_tokens=8000, system=system, tools=TOOLS, messages=msgs,
-                    effort=CHAT_EFFORT)
+                    effort=CHAT_EFFORT or None)
             except providers.ProviderError as e:
-                self.g.checker._api_error('chat', e)
+                self.g.checker._api_error('chat', e, provider)
                 self.convs.pop(chat_id, None)
                 return self._say(chat_id, f"I couldn't reach the model just now ({e.type_name}). "
                                           'Try again in a minute.')

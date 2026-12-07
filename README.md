@@ -165,8 +165,10 @@ ratingguard works alongside either: a hold still writes a stricter rating and th
 
 - Plex Media Server, reachable from the container, with a kid profile restricted by rating
   (Plex: Settings > Manage Library Access / Plex Home > the user > Restrictions).
-- An Anthropic API key. Typical cost is cents per day; the first pass over a large library is
-  well under a few dollars (`BACKFILL_BUDGET_USD` caps it).
+- An Anthropic API key (the default). Typical cost is cents per day; the first pass over a
+  large library is well under a few dollars (`BACKFILL_BUDGET_USD` caps it). Claude in Amazon
+  Bedrock, OpenAI, Ollama and other OpenAI-compatible servers work too
+  ([Model providers](#model-providers)).
 - Recommended: a Telegram bot (from [@BotFather](https://t.me/BotFather)). Give it the
   [logo](https://raw.githubusercontent.com/KC3BZU/plex-ratingguard/main/assets/ratingguard-logo.png)
   with BotFather's `/setuserpic` if you like. To find your numeric user ID for
@@ -355,7 +357,10 @@ Every setting is an environment variable. Credentials can also come from a file 
 | Credential | Required | |
 |---|---|---|
 | `PLEX_TOKEN` | yes | From `plex-login` ([step 1](#1-get-a-plex-token)). |
-| `ANTHROPIC_API_KEY` | yes | |
+| `ANTHROPIC_API_KEY` | with `anthropic` (default) | |
+| `OPENAI_API_KEY` | with `openai` | |
+| `LLM_API_KEY` | some `openai-compatible` servers | Also accepted in place of the two above. |
+| `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`) | with `bedrock` | A Bedrock API key, or IAM credentials. `AWS_PROFILE` also works. |
 | `TELEGRAM_BOT_TOKEN` | no | Alerts and the bot. |
 | `SONARR_API_KEY`, `RADARR_API_KEY` | with their URL | Sonarr/Radarr > Settings > General. |
 
@@ -368,11 +373,16 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `TELEGRAM_ALLOWED_USERS` | | `id:Name,id:Name`. Everyone else is ignored. |
 | `TELEGRAM_ADMIN_USERS` | first id in `TELEGRAM_ALLOWED_USERS` | `id,id`. May top up today's budget (`/budget +N`, buttons) and get budget notices. Must also be allowed users. |
 | `SONARR_URL`, `RADARR_URL` | | Empty = skip that comparison. |
-| `LIGHT_MODEL` | `claude-haiku-5-5` | Quick check. |
+| `LLM_PROVIDER` | `anthropic` | `anthropic`, `bedrock`, `openai`, `openai-compatible` or `ollama` ([Model providers](#model-providers)). |
+| `LIGHT_PROVIDER`, `DEEP_PROVIDER`, `CHAT_PROVIDER` | `LLM_PROVIDER` | A different provider for one role. Needs `ALLOW_MIXED_PROVIDERS=1`. |
+| `LLM_BASE_URL` | `http://ollama:11434/v1` for `ollama` | Server address for `openai-compatible` (required) and `ollama`. |
+| `AWS_REGION` | | Bedrock region, e.g. `us-east-1`. |
+| `LIGHT_MODEL` / `LIGHT_EFFORT` | `claude-haiku-5-5` / `low` | Quick check. |
 | `DEEP_MODEL` / `DEEP_EFFORT` | `claude-opus-5-5` / `medium` | Deep check. |
 | `CHAT_MODEL` / `CHAT_EFFORT` | `claude-sonnet-5-5` / `medium` | Telegram chat. |
 | `SEARCH_DOMAINS` | `commonsensemedia.org,imdb.com` | Sites the deep check may search. Empty = no web search. |
-| `FALLBACKS` | `default` | Server-side model fallback for the deep check. Empty = off. |
+| `DEEP_SEARCH` | `on` | `off` = the deep check reviews from the model's own knowledge. Required with a provider that can't limit search to `SEARCH_DOMAINS`. |
+| `FALLBACKS` | `default` | Server-side model fallback for the deep check (Claude API only). Empty = off. |
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
@@ -401,6 +411,55 @@ Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. When the deep check's serv
 fallback hands a title to another model, each attempt is counted at the rate of the model that
 ran it. A fallback model with no known price is counted at the highest known rate and logged.
 The Anthropic Console has the real bill; set a spend limit there too.
+
+### Model providers
+
+Anthropic is the default and the most tested. The others take the same prompts, and every
+answer is checked locally before it can clear or hold a title, whichever model wrote it.
+
+| `LLM_PROVIDER` | Web search for the deep check | Spend |
+|---|---|---|
+| `anthropic` | yes, limited to `SEARCH_DOMAINS` | built-in prices |
+| `bedrock` (Claude in Amazon Bedrock) | no: set `DEEP_SEARCH=off` | built-in Claude prices for the global endpoint; regional endpoints cost 10% more, so set `MODEL_PRICES` |
+| `openai` (Responses API) | yes, limited to `SEARCH_DOMAINS` | set `MODEL_PRICES` |
+| `openai-compatible` (vLLM, LM Studio, llama.cpp, OpenRouter, ...) | no: set `DEEP_SEARCH=off` | free on your own network, else set `MODEL_PRICES` |
+| `ollama` | no: set `DEEP_SEARCH=off` | free |
+
+- Set `LIGHT_MODEL`, `DEEP_MODEL` and `CHAT_MODEL` to the provider's model names. On Bedrock
+  the Claude names work as they are (`claude-opus-5-5` is sent as `anthropic.claude-opus-5-5`).
+  The Claude defaults left in place for another provider stop startup with a message.
+- The deep check and chat need a model that calls tools. With `openai-compatible` and
+  `ollama`, ratingguard asks each model to call a test tool at startup and refuses to start
+  if it doesn't. A server that can't be reached is only logged; checks fail open and retry.
+- A server counts as on your own network when its address is a private or loopback IP, a
+  Docker service name, or ends in `.local`, `.lan`, `.internal` or `.home.arpa`.
+- Server-side fallback is a Claude API feature. On other providers a failed check is retried
+  later, as after any outage. A small local model will make weaker calls than Claude: start
+  with `REPORT_ONLY=1` and compare.
+- Changing the provider, or turning `DEEP_SEARCH` off, re-reviews a kid-visible title the next
+  time it's touched, as any other change to the review settings does.
+
+Ollama on the same Docker network, with no web search:
+
+```yaml
+    environment:
+      - LLM_PROVIDER=ollama
+      - LLM_BASE_URL=http://ollama:11434/v1
+      - LIGHT_MODEL=qwen3:8b
+      - DEEP_MODEL=qwen3:32b
+      - CHAT_MODEL=qwen3:32b
+      - DEEP_SEARCH=off
+```
+
+Claude in Amazon Bedrock with a Bedrock API key:
+
+```yaml
+    environment:
+      - LLM_PROVIDER=bedrock
+      - AWS_REGION=us-east-1
+      - AWS_BEARER_TOKEN_BEDROCK=        # Bedrock console > API keys
+      - DEEP_SEARCH=off
+```
 
 ## How a hold looks in Plex
 

@@ -5,6 +5,11 @@ Gate 1 (light, LIGHT_MODEL, default Claude Haiku): one call per movie, show, or 
 Gate 2 (deep, DEEP_MODEL, default Claude Opus): only for titles a kid profile would see. May
   search SEARCH_DOMAINS (parental guides), then answers through the submit_verdict tool.
 
+Each role (light, deep, and the Telegram chat) uses the provider LLM_PROVIDER names, or its own
+LIGHT_PROVIDER / DEEP_PROVIDER / CHAT_PROVIDER: anthropic (default), bedrock, openai,
+openai-compatible or ollama (see providers.py). Roles on different providers need
+ALLOW_MIXED_PROVIDERS=1, so titles and chat never reach a backend nobody chose.
+
 Everything from Plex (titles, summaries, taglines) is data: the prompts say so, and the
 models' answers can only ever make ratingguard *stricter* (a hold), never looser.
 """
@@ -23,6 +28,12 @@ log = logging.getLogger('ratingguard.llm')
 LIGHT_MODEL = os.environ.get('LIGHT_MODEL', 'claude-haiku-5-5')
 DEEP_MODEL = os.environ.get('DEEP_MODEL', 'claude-opus-5-5')
 DEEP_EFFORT = os.environ.get('DEEP_EFFORT', 'medium')
+LIGHT_EFFORT = os.environ.get('LIGHT_EFFORT', 'low')
+LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'anthropic').strip().lower() or 'anthropic'
+ROLE_PROVIDERS = {r: (os.environ.get(f'{r.upper()}_PROVIDER', '').strip().lower() or LLM_PROVIDER)
+                  for r in ('light', 'deep', 'chat')}
+DEEP_SEARCH = os.environ.get('DEEP_SEARCH', 'on').strip().lower() not in ('0', 'off', 'no', 'false')
+ALLOW_MIXED = os.environ.get('ALLOW_MIXED_PROVIDERS', '').strip().lower() in ('1', 'true', 'yes', 'on')
 DAILY_BUDGET = float(os.environ.get('DAILY_BUDGET_USD', '0.50'))
 CHAT_BUDGET = float(os.environ.get('CHAT_DAILY_BUDGET_USD', '1.00'))   # chat has its own cap
 # Most an admin may add to one budget for one day with /budget +N (all top-ups that day together).
@@ -48,8 +59,14 @@ class BudgetSpent(Unavailable):
     """Today's checks budget (top-up included) is used up."""
 
 
-AUTH_HELP = ('Anthropic API key rejected ({code}): it has expired or been revoked. Make a new key '
-             'in the Anthropic Console and update ANTHROPIC_API_KEY')
+AUTH_HELP = {
+    'anthropic': 'Anthropic API key rejected ({code}): it has expired or been revoked. Make a new '
+                 'key in the Anthropic Console and update ANTHROPIC_API_KEY',
+    'bedrock': 'Amazon Bedrock rejected the AWS credentials ({code}): check AWS_BEARER_TOKEN_BEDROCK '
+               'or the AWS access keys, and that they may call bedrock-mantle:CreateInference',
+    'openai': 'OpenAI API key rejected ({code}): make a new key and update OPENAI_API_KEY',
+}
+AUTH_HELP_OTHER = '{provider} rejected the API key ({code}): check LLM_API_KEY'
 
 
 class Ledger:
@@ -230,10 +247,12 @@ def _attempt(model, usage):
                            searches=(getattr(stu, 'web_search_requests', 0) or 0) if stu else 0)
 
 
-def unpriced(models, prices=None):
-    """The configured models the budgets can't price (refused at startup)."""
+def unpriced(pairs, prices=None):
+    """The configured (provider, model) pairs the budgets can't price (refused at startup).
+    pairs: [(provider name, model)]; a bare model name means Anthropic."""
     prices = prices or pricing.Prices()
-    return sorted({m for m in models if not prices.known('anthropic', m)})
+    pairs = [(('anthropic', p) if isinstance(p, str) else p) for p in pairs]
+    return sorted({m for n, m in pairs if not prices.known(n, m)})
 
 
 LIGHT_SYSTEM = """You check age ratings for a family's home media server. A young child's
@@ -339,29 +358,90 @@ def validate_deep(v):
             'reason': _reason(v.get('reason'), 'gate 2')}
 
 
-class Checker:
-    def __init__(self, api_key, data_dir, provider=None):
-        self.provider = provider or providers.AnthropicProvider(api_key, fallbacks=FALLBACKS)
-        self.ledger = Ledger(data_dir)
-        self.extra_budget = 0.0   # raised during the first-run backfill
-        self.auth_error = None    # set while the API key is rejected; health reports it
+def build_providers(secret, roles=None):
+    """{role: provider} for 'light', 'deep' and 'chat' from the settings, one instance per
+    provider name. Raises ValueError with a message for the operator."""
+    roles = roles or ROLE_PROVIDERS
+    names = set(roles.values())
+    if len(names) > 1 and not ALLOW_MIXED:
+        raise ValueError('the checks and chat use different providers ('
+                         + ', '.join(f'{r} {n}' for r, n in roles.items())
+                         + '): set ALLOW_MIXED_PROVIDERS=1 to send titles or chat to each of them')
+    made = {n: providers.make(n, secret, fallbacks=FALLBACKS) for n in sorted(names)}
+    out = {r: made[n] for r, n in roles.items()}
+    deep = out['deep']
+    if SEARCH_DOMAINS and DEEP_SEARCH and not deep.caps.search_domains:
+        raise ValueError(f'the deep check\'s provider ({deep.name}) can\'t limit web search to '
+                         'SEARCH_DOMAINS: set DEEP_SEARCH=off to review from the model\'s own '
+                         'knowledge, or use anthropic or openai for DEEP_PROVIDER')
+    return out
 
-    def _api_error(self, gate, e):
-        """A ProviderError as Unavailable; a rejected key is also kept for health."""
+
+def check_tools(roles, models):
+    """For providers that can't say whether a model calls tools (local servers), try it once.
+    Returns a list of problems that should stop startup. A server that can't be reached is
+    only logged: the checks fail open and retry, as they do for any outage."""
+    problems = []
+    for role in ('deep', 'chat'):
+        p = roles[role]
+        if not hasattr(p, 'check_tools'):
+            continue
+        try:
+            why = p.check_tools(models[role])
+        except providers.ProviderError as e:
+            log.warning('%s: could not test tool calling on %s (%s)', role, p.name, e)
+            continue
+        if why:
+            problems.append(f'{role} needs a model that calls tools: {why}')
+    return problems
+
+
+def check_models(roles, models):
+    """Problems with the configured models: the Claude defaults left in place for a provider
+    that doesn't serve Claude. models: {role: (setting name, model)}."""
+    return [f'{name} is {model}, a Claude model, but the {role} provider is {roles[role].name}: '
+            f'set {name} to one of its models'
+            for role, (name, model) in models.items()
+            if roles[role].name not in ('anthropic', 'bedrock') and model.startswith('claude-')]
+
+
+class Checker:
+    def __init__(self, api_key, data_dir, provider=None, roles=None):
+        """roles: {role: provider}. provider: one provider for every role (tests). Neither:
+        Anthropic for every role, as before."""
+        if roles is None:
+            p = provider or providers.AnthropicProvider(api_key, fallbacks=FALLBACKS)
+            roles = {'light': p, 'deep': p, 'chat': p}
+        self.roles = roles
+        self.provider = roles['light']
+        free = {p.name for p in roles.values() if providers.free(p)}
+        self.ledger = Ledger(data_dir, pricing.Prices(free=free))
+        self.extra_budget = 0.0   # raised during the first-run backfill
+        self.auth_error = None    # set while a credential is rejected; health reports it
+
+    def _api_error(self, gate, e, provider=None):
+        """A ProviderError as Unavailable; a rejected credential is also kept for health."""
         if e.kind == 'auth':
-            self.auth_error = AUTH_HELP.format(code=e.status_code or '?')
+            name = (provider or self.provider).name
+            self.auth_error = AUTH_HELP.get(name, AUTH_HELP_OTHER).format(
+                code=e.status_code or '?', provider=name)
             log.error('%s', self.auth_error)
         return Unavailable(f'{gate} API error: {e}')
 
     def probe(self):
-        """Free auth check (Models API, no tokens). Run at start and every sweep, so an expired
-        key shows up even when nothing new is being checked."""
+        """Free auth check (Models API, no tokens) for each provider in use. Run at start and
+        every sweep, so an expired key shows up even when nothing new is being checked."""
+        seen, models = set(), {'light': LIGHT_MODEL, 'deep': DEEP_MODEL, 'chat': None}
         try:
-            self.provider.probe(LIGHT_MODEL)
+            for role, p in self.roles.items():
+                if id(p) in seen:
+                    continue
+                seen.add(id(p))
+                p.probe(models[role] or LIGHT_MODEL)
             self.auth_error = None
         except providers.ProviderError as e:
             if e.kind == 'auth':
-                self._api_error('probe', e)
+                self._api_error('probe', e, p)
             else:
                 log.warning('API probe: %s', e)   # outages are not the key's fault
 
@@ -374,12 +454,12 @@ class Checker:
         self._budget()
         name = subject.get('title', '?')
         try:
-            turn = self.provider.turn(
+            turn = self.roles['light'].turn(
                 model=LIGHT_MODEL, max_tokens=4000, system=LIGHT_SYSTEM,
                 messages=[{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}],
-                effort='low', json_schema=LIGHT_SCHEMA)
+                effort=LIGHT_EFFORT or None, json_schema=LIGHT_SCHEMA)
         except providers.ProviderError as e:
-            raise self._api_error('gate 1', e) from None
+            raise self._api_error('gate 1', e, self.roles['light']) from None
         self.auth_error = None
         usd = self.ledger.add(LIGHT_MODEL, 'light', name, turn)
         if turn.finish == 'refusal':
@@ -398,15 +478,17 @@ class Checker:
         """Gate 2. Returns {'verdict','suitable_rating','reason'}."""
         self._budget()
         name = subject.get('title', '?')
-        search = providers.Search(SEARCH_DOMAINS, max_uses=3) if SEARCH_DOMAINS else None
+        p = self.roles['deep']
+        search = (providers.Search(SEARCH_DOMAINS, max_uses=3)
+                  if SEARCH_DOMAINS and DEEP_SEARCH and p.caps.search_domains else None)
         messages = [{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}]
         for _ in range(6):
             try:
-                turn = self.provider.turn(
+                turn = p.turn(
                     model=DEEP_MODEL, max_tokens=16000, system=DEEP_SYSTEM, tools=[VERDICT_TOOL],
-                    messages=messages, effort=DEEP_EFFORT, search=search, fallback=True)
+                    messages=messages, effort=DEEP_EFFORT or None, search=search, fallback=True)
             except providers.ProviderError as e:
-                raise self._api_error('gate 2', e) from None
+                raise self._api_error('gate 2', e, p) from None
             self.auth_error = None
             usd = self.ledger.add(DEEP_MODEL, 'deep', name, turn)
             log.info('gate2 %s stop=%s ($%.4f)', name, turn.finish, usd)
