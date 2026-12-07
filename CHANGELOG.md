@@ -3,7 +3,7 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.6.0 (2026-12-07)
 
 - New shadow mode (#33): set `SHADOW_DEEP_MODEL` and/or `SHADOW_LIGHT_MODEL` (and optionally
   `SHADOW_PROVIDER`) to have a candidate model screen the same titles as the trusted one for
