@@ -3,7 +3,7 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.5.0 (2026-12-06)
 
 - Model calls now go through a small provider layer (`app/providers.py`) with Anthropic as the
   only and default backend. Settings and behaviour are unchanged; this prepares for other
