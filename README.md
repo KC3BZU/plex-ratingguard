@@ -376,6 +376,7 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
+| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. A configured model with no price stops startup. |
 | `BUDGET_TOPUP_MAX_USD` | `5.00` | Most admins can add to one budget (checks or chat) in one day with `/budget +N`. |
 | `BUDGET_WARN_PERCENT` | `80` | Heads-up to admins, once a day per budget, at this share of the cap. `0` = off. |
 | `CHAT_IDLE_MINUTES` | `30` | Chat forgets the conversation after this long. |
@@ -395,8 +396,11 @@ follow redirects, so they can't be sent on to another host or downgraded to `htt
 each URL at the final address, with the right scheme and port: a redirect shows up as an error
 naming both addresses.
 
-Spend figures are estimates from token counts; the Anthropic Console has the real bill. Set a
-spend limit there too.
+Spend figures are estimates from token counts, priced per model from a built-in table of
+Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. When the deep check's server-side
+fallback hands a title to another model, each attempt is counted at the rate of the model that
+ran it. A fallback model with no known price is counted at the highest known rate and logged.
+The Anthropic Console has the real bill; set a spend limit there too.
 
 ## How a hold looks in Plex
 
@@ -415,8 +419,9 @@ Everything is in the `/data` volume:
   apply): time, title and Plex ids, ratings, the check's reason, and the name (from
   `TELEGRAM_ALLOWED_USERS`) of whoever tapped a button. It is the record of what changed in
   Plex, so ratingguard keeps it until you delete or rotate it yourself; it holds no chat text.
-- `usage.jsonl`: one line per model call, for the daily spend caps: time, day, check
-  (`light`, `deep` or `chat`), model, token counts and estimated cost. Automatic checks also
+- `usage.jsonl`: one line per billed model attempt, for the daily spend caps: time, day, check
+  (`light`, `deep` or `chat`), provider, the model that ran (`requested` names the configured
+  model when a fallback model ran instead), token counts, searches and estimated cost. Automatic checks also
   record the title they checked. A `/budget` top-up is a `topup` line with the budget and
   amount (not spend). Chat records hold only a random request id, never what you
   wrote. Lines older than `USAGE_KEEP_DAYS` (default 90) are removed at startup and at

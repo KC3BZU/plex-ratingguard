@@ -15,6 +15,7 @@ import os
 import threading
 import time
 
+import pricing
 import providers
 
 log = logging.getLogger('ratingguard.llm')
@@ -33,11 +34,6 @@ KID_RATINGS = ', '.join(r.strip().upper() for r in os.environ.get(
     'KID_RATINGS', 'TV-Y,TV-G,G').split(',') if r.strip())
 KID_AGES = os.environ.get('KID_AGES', '3 to 7')   # who the kid profile is for, in the prompts
 
-# USD per million tokens (input, output); web search ~ $10 / 1,000. Estimates for the daily
-# cap only; the Anthropic console has the real bill.
-PRICES = {'claude-opus-5-5': (4.0, 20.0), 'claude-sonnet-5-5': (2.0, 10.0),
-          'claude-haiku-5-5': (0.10, 0.50)}
-SEARCH_USD = 0.01
 
 
 # The error a budget-deferred check is retried with (pending.last_error); /budget +N matches it.
@@ -57,7 +53,10 @@ AUTH_HELP = ('Anthropic API key rejected ({code}): it has expired or been revoke
 
 
 class Ledger:
-    """Spend per day, appended to usage.jsonl: time, day, gate, model, token counts and cost.
+    """Spend per day, appended to usage.jsonl: one record per billed model attempt with time,
+    day, gate, provider, the model that ran, token counts and cost (see pricing.py). A request
+    that fell back to another model has one record per attempt; 'requested' names the model
+    that was asked for when another one ran.
 
     Screening gates ('light', 'deep') record the title they checked as subject; chat records
     only an opaque request id, never the parent's text. Records older than KEEP_DAYS are
@@ -68,14 +67,18 @@ class Ledger:
     for its day only: a restart the same day rebuilds it from the file, a new day drops it."""
     KEEP_DAYS = int(os.environ.get('USAGE_KEEP_DAYS', '90'))
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, prices=None):
         self.lock = threading.Lock()
+        self.prices = prices or pricing.Prices()
         self.path = os.path.join(data_dir, 'usage.jsonl')
         self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
         self.topups = {'checks': 0.0, 'chat': 0.0}
+        self.by_model = {}
         for r in self._prune():
             if r.get('day') == self.today:
                 self.spent += r.get('usd', 0)
+                if r.get('usd'):
+                    self.by_model[r.get('model', '?')] = self.by_model.get(r.get('model', '?'), 0) + r['usd']
                 if r.get('gate') == 'chat':
                     self.chat_spent += r.get('usd', 0)
                 elif r.get('gate') == 'topup' and r.get('budget') in self.topups:
@@ -128,6 +131,7 @@ class Ledger:
         if self._day() != self.today:
             self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
             self.topups = {'checks': 0.0, 'chat': 0.0}
+            self.by_model = {}
             self._prune()
 
     def remaining(self):
@@ -148,7 +152,8 @@ class Ledger:
             return {'day': self.today, 'checks_spent': self.spent - self.chat_spent,
                     'checks_budget': DAILY_BUDGET, 'checks_topup': self.topups['checks'],
                     'chat_spent': self.chat_spent, 'chat_budget': CHAT_BUDGET,
-                    'chat_topup': self.topups['chat'], 'topup_max': TOPUP_MAX}
+                    'chat_topup': self.topups['chat'], 'topup_max': TOPUP_MAX,
+                    'by_model': dict(self.by_model)}
 
     def topup(self, budget, usd):
         """Raise today's 'checks' or 'chat' budget by usd. Refused (ValueError, a message for
@@ -177,32 +182,58 @@ class Ledger:
         return self.spent
 
     def add(self, model, gate, subject, usage, request=None):
-        """subject: the title a screening gate checked. Ignored for gate 'chat', whose
-        records carry only the opaque request id."""
-        pin, pout = PRICES.get(model, PRICES['claude-opus-5-5'])
-        u = {k: getattr(usage, k, 0) or 0 for k in
-             ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
-        searches = getattr(usage, 'searches', None)
-        if searches is None:   # a raw Anthropic usage object
-            stu = getattr(usage, 'server_tool_use', None)
-            searches = (getattr(stu, 'web_search_requests', 0) or 0) if stu else 0
-        usd = (u['input_tokens'] * pin + u['cache_creation_input_tokens'] * pin * 1.25
-               + u['cache_read_input_tokens'] * pin * 0.1 + u['output_tokens'] * pout) / 1e6 \
-            + searches * SEARCH_USD
-        with self.lock:
-            self._rollover()
-            self.spent += usd
-            if gate == 'chat':
-                self.chat_spent += usd
-            rec = {'ts': time.time(), 'day': self.today, 'gate': gate, 'model': model}
+        """Record what one model call cost; returns the USD. model: the model that was asked
+        for. usage: a providers.Turn (every attempt it reports is recorded, each at the rate
+        of the model that ran it) or a single usage object. subject: the title a screening
+        gate checked. Ignored for gate 'chat', whose records carry only the opaque request id."""
+        attempts = getattr(usage, 'attempts', None) or [_attempt(model, usage)]
+        total, recs = 0.0, []
+        for a in attempts:
+            usd, how = self.prices.cost(a)
+            total += usd
+            rec = {'gate': gate, 'provider': a.provider, 'model': a.model}
+            if a.model != model:
+                rec['requested'] = model
             if subject and gate != 'chat':
                 rec['subject'] = subject[:120]
             if request:
                 rec['request'] = request
-            rec.update(usd=round(usd, 5), searches=searches, **u)
+            rec.update(usd=round(usd, 5), searches=a.searches,
+                       **{k: getattr(a, k) for k in TOKEN_FIELDS})
+            if how != 'rate':
+                rec['priced'] = how
+            recs.append((usd, rec))
+        with self.lock:
+            self._rollover()
             with open(self.path, 'a') as f:
-                f.write(json.dumps(rec) + '\n')
-        return usd
+                for usd, rec in recs:
+                    self.spent += usd
+                    if gate == 'chat':
+                        self.chat_spent += usd
+                    if usd:
+                        self.by_model[rec['model']] = self.by_model.get(rec['model'], 0) + usd
+                    f.write(json.dumps({'ts': time.time(), 'day': self.today, **rec}) + '\n')
+        return total
+
+
+TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens',
+                'cache_read_input_tokens')
+
+
+def _attempt(model, usage):
+    """A bare usage object (old callers, tests) as one attempt by `model`."""
+    if isinstance(usage, providers.Usage):
+        return usage
+    stu = getattr(usage, 'server_tool_use', None)
+    return providers.Usage('anthropic', model,
+                           *(getattr(usage, k, 0) or 0 for k in TOKEN_FIELDS),
+                           searches=(getattr(stu, 'web_search_requests', 0) or 0) if stu else 0)
+
+
+def unpriced(models, prices=None):
+    """The configured models the budgets can't price (refused at startup)."""
+    prices = prices or pricing.Prices()
+    return sorted({m for m in models if not prices.known('anthropic', m)})
 
 
 LIGHT_SYSTEM = """You check age ratings for a family's home media server. A young child's
@@ -350,7 +381,7 @@ class Checker:
         except providers.ProviderError as e:
             raise self._api_error('gate 1', e) from None
         self.auth_error = None
-        usd = self.ledger.add(LIGHT_MODEL, 'light', name, turn.usage)
+        usd = self.ledger.add(LIGHT_MODEL, 'light', name, turn)
         if turn.finish == 'refusal':
             raise Unavailable('gate 1 refused')
         if turn.finish == 'max_tokens':
@@ -377,7 +408,7 @@ class Checker:
             except providers.ProviderError as e:
                 raise self._api_error('gate 2', e) from None
             self.auth_error = None
-            usd = self.ledger.add(DEEP_MODEL, 'deep', name, turn.usage)
+            usd = self.ledger.add(DEEP_MODEL, 'deep', name, turn)
             log.info('gate2 %s stop=%s ($%.4f)', name, turn.finish, usd)
             if turn.finish == 'refusal':
                 raise Unavailable('gate 2 refused')
