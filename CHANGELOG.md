@@ -3,6 +3,21 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- New `/budget` command: today's spend for the checks and for chat against their caps, any
+  top-up, and how many kid-visible titles are waiting because the checks budget is spent.
+  Admins can raise today's cap with `/budget +N` or `/budget chat +N`, or with the **+$1 today**
+  / **+$2 today** buttons. Top-ups last until midnight (a restart keeps them), are limited by
+  `BUDGET_TOPUP_MAX_USD` (5) per budget per day, are recorded in `usage.jsonl` and
+  `audit.jsonl`, and run checks that were waiting for budget right away. Spend is never reset.
+  Buttons from an earlier day are refused.
+- Admins get one message a day when the checks budget runs out (with the count of kid-visible
+  titles waiting and the top-up buttons) and when chat hits its cap, plus a heads-up at
+  `BUDGET_WARN_PERCENT` (80) of a cap. Kept in the database, so a restart doesn't repeat them.
+  The chat's "budget used up" reply now says how to top up.
+- New `TELEGRAM_ADMIN_USERS` (default: the first user in `TELEGRAM_ALLOWED_USERS`).
+
 ## 0.3.0 (2026-12-06)
 
 - The README describes screening as what it is: checks run after Plex adds or refreshes a

@@ -205,6 +205,15 @@ class Store:
     def due_pending(self):
         return [r['rk'] for r in self.q('select rk from pending where due<=?', time.time())]
 
+    def requeue_pending(self, like):
+        """Make retries whose last error contains `like` due now; returns their keys."""
+        with self.lock:
+            rks = [r['rk'] for r in self.db.execute(
+                "select rk from pending where last_error like '%' || ? || '%'", (like,))]
+            self.db.execute("update pending set due=? where last_error like '%' || ? || '%'",
+                            (time.time(), like))
+            return rks
+
     def drop_pending(self, rk):
         self.q('delete from pending where rk=?', rk)
 

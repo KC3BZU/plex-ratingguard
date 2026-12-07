@@ -24,6 +24,8 @@ DEEP_MODEL = os.environ.get('DEEP_MODEL', 'claude-opus-5-5')
 DEEP_EFFORT = os.environ.get('DEEP_EFFORT', 'medium')
 DAILY_BUDGET = float(os.environ.get('DAILY_BUDGET_USD', '0.50'))
 CHAT_BUDGET = float(os.environ.get('CHAT_DAILY_BUDGET_USD', '1.00'))   # chat has its own cap
+# Most an admin may add to one budget for one day with /budget +N (all top-ups that day together).
+TOPUP_MAX = float(os.environ.get('BUDGET_TOPUP_MAX_USD', '5.00'))
 FALLBACKS = os.environ.get('FALLBACKS', 'default')   # server-side model fallback for the deep check; "" = off
 SEARCH_DOMAINS = [d.strip() for d in os.environ.get(
     'SEARCH_DOMAINS', 'commonsensemedia.org,imdb.com').split(',') if d.strip()]
@@ -38,8 +40,16 @@ PRICES = {'claude-opus-5-5': (4.0, 20.0), 'claude-sonnet-5-5': (2.0, 10.0),
 SEARCH_USD = 0.01
 
 
+# The error a budget-deferred check is retried with (pending.last_error); /budget +N matches it.
+BUDGET_SPENT = 'daily budget ${:.2f} spent'
+
+
 class Unavailable(Exception):
     """The LLM can't answer right now (API error, refusal, budget). Caller fails open."""
+
+
+class BudgetSpent(Unavailable):
+    """Today's checks budget (top-up included) is used up."""
 
 
 AUTH_HELP = ('Anthropic API key rejected ({code}): it has expired or been revoked. Make a new key '
@@ -51,19 +61,30 @@ class Ledger:
 
     Screening gates ('light', 'deep') record the title they checked as subject; chat records
     only an opaque request id, never the parent's text. Records older than KEEP_DAYS are
-    pruned at startup and at each day rollover."""
+    pruned at startup and at each day rollover.
+
+    A top-up (/budget +N) is a record with gate 'topup', the budget it raises ('checks' or
+    'chat') and topup_usd; it has no usd, so it never counts as spend. It raises that budget
+    for its day only: a restart the same day rebuilds it from the file, a new day drops it."""
     KEEP_DAYS = int(os.environ.get('USAGE_KEEP_DAYS', '90'))
 
     def __init__(self, data_dir):
         self.lock = threading.Lock()
         self.path = os.path.join(data_dir, 'usage.jsonl')
         self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
-        self.chat_budget = CHAT_BUDGET
+        self.topups = {'checks': 0.0, 'chat': 0.0}
         for r in self._prune():
             if r.get('day') == self.today:
                 self.spent += r.get('usd', 0)
                 if r.get('gate') == 'chat':
                     self.chat_spent += r.get('usd', 0)
+                elif r.get('gate') == 'topup' and r.get('budget') in self.topups:
+                    self.topups[r['budget']] += float(r.get('topup_usd') or 0)
+
+    @property
+    def chat_budget(self):
+        """Today's chat cap, top-up included."""
+        return CHAT_BUDGET + self.topups['chat']
 
     def _prune(self):
         """Drop records older than KEEP_DAYS and chat text left by older versions; return the
@@ -106,18 +127,50 @@ class Ledger:
     def _rollover(self):
         if self._day() != self.today:
             self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
+            self.topups = {'checks': 0.0, 'chat': 0.0}
             self._prune()
 
     def remaining(self):
-        """For the automatic checks (chat spend not counted)."""
+        """For the automatic checks (chat spend not counted), today's top-up included."""
         with self.lock:
             self._rollover()
-            return DAILY_BUDGET - (self.spent - self.chat_spent)
+            return DAILY_BUDGET + self.topups['checks'] - (self.spent - self.chat_spent)
 
     def chat_remaining(self):
         with self.lock:
             self._rollover()
-            return CHAT_BUDGET - self.chat_spent
+            return CHAT_BUDGET + self.topups['chat'] - self.chat_spent
+
+    def snapshot(self):
+        """Today's figures for /budget, after any rollover."""
+        with self.lock:
+            self._rollover()
+            return {'day': self.today, 'checks_spent': self.spent - self.chat_spent,
+                    'checks_budget': DAILY_BUDGET, 'checks_topup': self.topups['checks'],
+                    'chat_spent': self.chat_spent, 'chat_budget': CHAT_BUDGET,
+                    'chat_topup': self.topups['chat'], 'topup_max': TOPUP_MAX}
+
+    def topup(self, budget, usd):
+        """Raise today's 'checks' or 'chat' budget by usd. Refused (ValueError, a message for
+        the parent) if usd isn't positive or would take today's top-ups for that budget past
+        TOPUP_MAX. Returns (day, today's total top-up for that budget)."""
+        if budget not in ('checks', 'chat'):
+            raise ValueError(f'unknown budget {budget!r}')
+        if not usd > 0:
+            raise ValueError('The amount must be more than $0.')
+        with self.lock:
+            self._rollover()
+            total = self.topups[budget] + usd
+            if total > TOPUP_MAX + 1e-9:
+                left = max(0.0, TOPUP_MAX - self.topups[budget])
+                raise ValueError(f'Top-ups are limited to ${TOPUP_MAX:.2f} per budget per day; '
+                                 f'${left:.2f} more is possible today.')
+            rec = {'ts': time.time(), 'day': self.today, 'gate': 'topup', 'budget': budget,
+                   'topup_usd': round(usd, 2)}
+            with open(self.path, 'a') as f:
+                f.write(json.dumps(rec) + '\n')
+            self.topups[budget] = total
+            return self.today, total
 
     def spent_today(self):
         self.remaining()
@@ -239,7 +292,7 @@ class Checker:
 
     def _budget(self):
         if self.ledger.remaining() + self.extra_budget <= 0:
-            raise Unavailable(f'daily budget ${DAILY_BUDGET:.2f} spent')
+            raise BudgetSpent(BUDGET_SPENT.format(DAILY_BUDGET))
 
     def light(self, subject):
         """Gate 1. subject: dict (JSON-able). Returns the parsed verdict dict."""
