@@ -31,6 +31,11 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   the default for another provider, a provider that can't search where `SEARCH_DOMAINS` asks,
   or a local model that doesn't call tools. Models on your own network cost nothing in the
   budgets.
+- New evaluation catalog (#16): `ratingguard.py evaluate --live` (`docker compose run --rm
+  ratingguard evaluate --live`) runs 21 kid-visible titles with known right answers through
+  the configured provider's checks and reports missed holds, unnecessary holds, unavailable
+  verdicts and the search setup, without touching Plex. Offline, it replays recorded answers
+  through every backend. See [Evaluating a model](README.md#evaluating-a-model).
 - Chat rejects tool arguments that aren't a JSON object, and its "couldn't reach" message no
   longer names Claude.
 

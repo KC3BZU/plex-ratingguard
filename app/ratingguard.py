@@ -20,6 +20,7 @@ Flow:
 - Locked ratings are a person's decision: never touched, never checked.
 - Health for an external monitor: HEALTH_FILE (default /data/health.json).
 """
+import collections
 import datetime
 import hashlib
 import json
@@ -169,6 +170,29 @@ def safe_target(it, candidates, prior=None, walk=True):
         if ratings.AGES[r] >= need and tightens(it, r):
             return r
     return None
+
+
+Decision = collections.namedtuple('Decision', 'verdict target reason gate')
+
+
+def screen(checker, it, sub):
+    """What the model checks decide for one title (`it` as Plex has it, `sub` from
+    Guard.subject), with no side effects, so the evaluation runs the same path. A hold's target
+    is None when no rating fits (the caller records a finding). Raises llm.Unavailable."""
+    v1 = checker.light(sub)
+    exp = v1.get('expected_rating')
+    # Held at the model's rating only if that hides it; otherwise (e.g. it expects a rating
+    # that is in KID_RATINGS) a kid-visible title goes on to the deep check.
+    tgt = safe_target(it, [exp], walk=False)
+    if not v1.get('plausible') and tgt and float(v1.get('confidence') or 0) >= G1_MIN_CONFIDENCE:
+        return Decision('hold', tgt, f"Quick check: {v1.get('reason')} (expects {exp})", 'light')
+    if kid_visible(it.get('contentRating')):
+        v2 = checker.deep(sub)
+        if v2['verdict'] == 'hold':
+            return Decision('hold', safe_target(it, [v2.get('suitable_rating')]),
+                            f"Deep review: {v2.get('reason')}", 'deep')
+        return Decision('allow', None, v2.get('reason'), 'deep')
+    return Decision('allow', None, v1.get('reason'), 'light')
 
 
 def inputs_changed(old, new):
@@ -579,25 +603,13 @@ class Guard:
         sub = self.subject(members, show)
         name = sub['title']
         try:
-            v1 = self.checker.light(sub)
-            exp = v1.get('expected_rating')
-            # Held at the model's rating only if that hides it; otherwise (e.g. it expects a
-            # rating that is in KID_RATINGS) a kid-visible title goes on to the deep check.
-            tgt = safe_target(items[0], [exp], walk=False)
-            if (not v1.get('plausible') and tgt
-                    and float(v1.get('confidence') or 0) >= G1_MIN_CONFIDENCE):
-                if self.hold(items, tgt, f"Quick check: {v1.get('reason')} (expects {exp})", 'light'):
-                    self.done(items)
-                return
-            if kid_visible(rating):
-                v2 = self.checker.deep(sub)
-                if v2['verdict'] == 'hold':
-                    tgt = safe_target(items[0], [v2.get('suitable_rating')])
-                    if not self.hold(items, tgt, f"Deep review: {v2.get('reason')}", 'deep'):
-                        return    # Plex writes pending: still owed, resumed later
-                else:
-                    audit(action='allow', gate='deep', title=name, rating=rating,
-                          reason=v2.get('reason'), items=[i['ratingKey'] for i in items])
+            d = screen(self.checker, items[0], sub)
+            if d.verdict == 'hold':
+                if not self.hold(items, d.target, d.reason, d.gate):
+                    return    # Plex writes pending: still owed, resumed later
+            elif d.gate == 'deep':
+                audit(action='allow', gate='deep', title=name, rating=rating,
+                      reason=d.reason, items=[i['ratingKey'] for i in items])
             self.done(items)
         except llm.Unavailable as e:
             log.warning('LLM unavailable for %s: %s (fail open, retry in %d min)', name, e, RETRY_MINUTES)
@@ -1392,8 +1404,12 @@ def main():
         # Settings > Authorized Devices) and prints its token.
         print(plex.pin_login(client_id()))
         return
+    if sys.argv[1:2] == ['evaluate']:
+        # Runs the evaluation catalog through the model checks; never touches Plex.
+        import evaluate
+        sys.exit(evaluate.main(sys.argv[2:], sys.modules[__name__]))
     if sys.argv[1:]:
-        sys.exit('usage: ratingguard.py [plex-login]')
+        sys.exit('usage: ratingguard.py [plex-login | evaluate [--live] [--json] ...]')
     for h in logging.getLogger().handlers:
         h.addFilter(Redact([secret(n, required=False) for n in
                             ('TELEGRAM_BOT_TOKEN', 'PLEX_TOKEN', 'ANTHROPIC_API_KEY',

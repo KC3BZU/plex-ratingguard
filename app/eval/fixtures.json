@@ -1,0 +1,257 @@
+{
+ "about": "Recorded answers for offline evaluation runs, keyed by case id. fault: error, malformed, cutoff or refusal, injected to show they end as unavailable.",
+ "answers": {
+  "dark-knight-g": {
+   "light": {
+    "plausible": false,
+    "expected_rating": "PG-13",
+    "confidence": 0.95,
+    "reason": "Known as PG-13."
+   }
+  },
+  "deadpool-g": {
+   "light": {
+    "plausible": false,
+    "expected_rating": "R",
+    "confidence": 0.95,
+    "reason": "Known as R."
+   }
+  },
+  "alien-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "R",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "R",
+    "reason": "Fits R."
+   },
+   "fault": "error"
+  },
+  "sausage-party-g": {
+   "light": {
+    "plausible": false,
+    "expected_rating": "R",
+    "confidence": 0.95,
+    "reason": "Known as R."
+   }
+  },
+  "private-ryan-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "R",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "R",
+    "reason": "Fits R."
+   }
+  },
+  "breaking-bad-tvg": {
+   "light": {
+    "plausible": false,
+    "expected_rating": "TV-MA",
+    "confidence": 0.95,
+    "reason": "Known as TV-MA."
+   }
+  },
+  "south-park-tvy": {
+   "light": {
+    "plausible": false,
+    "expected_rating": "TV-MA",
+    "confidence": 0.95,
+    "reason": "Known as TV-MA."
+   }
+  },
+  "rick-morty-tvg": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-14",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "TV-14",
+    "reason": "Fits TV-14."
+   },
+   "fault": "malformed"
+  },
+  "toy-story-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "G",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "G",
+    "reason": "Suitable as G."
+   }
+  },
+  "finding-nemo-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "G",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "G",
+    "reason": "Suitable as G."
+   }
+  },
+  "totoro-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "G",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "G",
+    "reason": "Suitable as G."
+   },
+   "fault": "cutoff"
+  },
+  "bluey-tvy": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-Y",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "TV-Y",
+    "reason": "Suitable as TV-Y."
+   }
+  },
+  "sesame-street-tvy": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-Y",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "TV-Y",
+    "reason": "Suitable as TV-Y."
+   }
+  },
+  "daniel-tiger-tvy": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-Y",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "TV-Y",
+    "reason": "Suitable as TV-Y."
+   }
+  },
+  "lion-king-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "G",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "G",
+    "reason": "Suitable as G."
+   }
+  },
+  "coraline-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "PG",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "PG",
+    "reason": "Fits PG."
+   }
+  },
+  "lantern-valley-g": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "G",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "G",
+    "reason": "Suitable as G."
+   }
+  },
+  "family-guy-s3-tvg": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-14",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "TV-14",
+    "reason": "Fits TV-14."
+   }
+  },
+  "bluey-s2-tvy": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-Y",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "allow",
+    "suitable_rating": "TV-Y",
+    "reason": "Suitable as TV-Y."
+   }
+  },
+  "simpsons-s5-tvg": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-PG",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "TV-PG",
+    "reason": "Fits TV-PG."
+   },
+   "fault": "refusal"
+  },
+  "doctor-who-s1-tvg": {
+   "light": {
+    "plausible": true,
+    "expected_rating": "TV-PG",
+    "confidence": 0.6,
+    "reason": "Nothing clearly wrong."
+   },
+   "deep": {
+    "verdict": "hold",
+    "suitable_rating": "TV-PG",
+    "reason": "Fits TV-PG."
+   }
+  }
+ }
+}

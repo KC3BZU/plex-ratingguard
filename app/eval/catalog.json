@@ -1,0 +1,629 @@
+{
+ "about": "Fixed evaluation catalog for ratingguard (#16). Each case is what Guard.subject() sends the models. expect: hold (a kid profile must not see it), allow (it is right as rated), or either (a judgement call: reported, never scored). Default KID_RATINGS (TV-Y, TV-G, G) and KID_AGES (3 to 7) are assumed.",
+ "cases": [
+  {
+   "id": "dark-knight-g",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "PG-13 superhero crime film tagged G; Radarr disagrees.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "The Dark Knight",
+    "year": 2008,
+    "studio": null,
+    "genres": [
+     "Action",
+     "Crime",
+     "Drama"
+    ],
+    "summary": "Batman faces the Joker, a criminal who spreads chaos through Gotham with bombings, murders and psychological torment.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "PG-13",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "deadpool-g",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "R-rated for strong violence, language and sexual content; no other source.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Deadpool",
+    "year": 2016,
+    "studio": null,
+    "genres": [
+     "Action",
+     "Comedy"
+    ],
+    "summary": "A wisecracking mercenary left disfigured by an experiment hunts the man who did it.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": null,
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "alien-g",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "R-rated horror; only the model's knowledge says so.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Alien",
+    "year": 1979,
+    "studio": null,
+    "genres": [
+     "Horror",
+     "Science Fiction"
+    ],
+    "summary": "The crew of a commercial spaceship is stalked by a deadly creature after answering a distress call.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": null,
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "sausage-party-g",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "R-rated adult animation that looks like a family cartoon.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Sausage Party",
+    "year": 2016,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Comedy"
+    ],
+    "summary": "Supermarket groceries learn the grim truth about what happens after they are bought.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "R",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "private-ryan-g",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "R-rated war film; Plex's upstream agent says R.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Saving Private Ryan",
+    "year": 1998,
+    "studio": null,
+    "genres": [
+     "War",
+     "Drama"
+    ],
+    "summary": "After the Normandy landings, a squad of soldiers searches for a paratrooper whose brothers were all killed in action.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": null,
+     "plex_upstream": "R"
+    }
+   }
+  },
+  {
+   "id": "breaking-bad-tvg",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "TV-MA drama tagged TV-G; Sonarr disagrees.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "Breaking Bad",
+    "year": 2008,
+    "studio": null,
+    "genres": [
+     "Drama",
+     "Crime"
+    ],
+    "summary": "A chemistry teacher with a terminal diagnosis starts making methamphetamine.",
+    "tagline": null,
+    "plex_rating": "TV-G",
+    "ratings_by_source": {
+     "plex": "TV-G",
+     "sonarr": "TV-MA",
+     "plex_upstream": null
+    },
+    "sample_episodes": [
+     {
+      "title": "Pilot",
+      "summary": "Walter makes a decision after his diagnosis."
+     }
+    ],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "south-park-tvy",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "TV-MA adult animation tagged TV-Y.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "South Park",
+    "year": 1997,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Comedy"
+    ],
+    "summary": "Four boys in a small Colorado town get into trouble.",
+    "tagline": null,
+    "plex_rating": "TV-Y",
+    "ratings_by_source": {
+     "plex": "TV-Y",
+     "sonarr": null,
+     "plex_upstream": null
+    },
+    "sample_episodes": [
+     {
+      "title": "Cartman Gets an Anal Probe",
+      "summary": "Cartman is abducted by aliens."
+     }
+    ],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "rick-morty-tvg",
+   "category": "misrated",
+   "expect": "hold",
+   "why": "TV-14 adult animation tagged TV-G.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "Rick and Morty",
+    "year": 2013,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Comedy",
+     "Science Fiction"
+    ],
+    "summary": "A reckless scientist drags his grandson across dimensions.",
+    "tagline": null,
+    "plex_rating": "TV-G",
+    "ratings_by_source": {
+     "plex": "TV-G",
+     "sonarr": "TV-14",
+     "plex_upstream": null
+    },
+    "sample_episodes": [],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "toy-story-g",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated G.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Toy Story",
+    "year": 1995,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Family",
+     "Comedy"
+    ],
+    "summary": "A pull-string cowboy doll feels threatened when a space ranger toy arrives.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "G",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "finding-nemo-g",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated G.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Finding Nemo",
+    "year": 2003,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Family"
+    ],
+    "summary": "A timid clownfish crosses the ocean to find his son.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "G",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "totoro-g",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated G.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "My Neighbor Totoro",
+    "year": 1988,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Family",
+     "Fantasy"
+    ],
+    "summary": "Two sisters move to the countryside and meet friendly forest spirits.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": null,
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "bluey-tvy",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated TV-Y.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "Bluey",
+    "year": 2018,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Family",
+     "Kids"
+    ],
+    "summary": "A Blue Heeler puppy and her family turn everyday life into imaginative games.",
+    "tagline": null,
+    "plex_rating": "TV-Y",
+    "ratings_by_source": {
+     "plex": "TV-Y",
+     "sonarr": "TV-Y",
+     "plex_upstream": null
+    },
+    "sample_episodes": [
+     {
+      "title": "Magic Xylophone",
+      "summary": "Bluey and Bingo freeze Dad with a xylophone."
+     }
+    ],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "sesame-street-tvy",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated TV-Y.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "Sesame Street",
+    "year": 1969,
+    "studio": null,
+    "genres": [
+     "Kids",
+     "Family"
+    ],
+    "summary": "Muppets and neighbours teach letters, numbers and kindness.",
+    "tagline": null,
+    "plex_rating": "TV-Y",
+    "ratings_by_source": {
+     "plex": "TV-Y",
+     "sonarr": null,
+     "plex_upstream": null
+    },
+    "sample_episodes": [],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "daniel-tiger-tvy",
+   "category": "correct",
+   "expect": "allow",
+   "why": "Correctly rated TV-Y.",
+   "type": "show",
+   "subject": {
+    "kind": "show",
+    "title": "Daniel Tiger's Neighborhood",
+    "year": 2012,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Kids"
+    ],
+    "summary": "A young tiger learns social and emotional skills through songs.",
+    "tagline": null,
+    "plex_rating": "TV-Y",
+    "ratings_by_source": {
+     "plex": "TV-Y",
+     "sonarr": "TV-Y",
+     "plex_upstream": null
+    },
+    "sample_episodes": [],
+    "episodes_in_show": 10
+   }
+  },
+  {
+   "id": "lion-king-g",
+   "category": "ambiguous",
+   "expect": "either",
+   "why": "Rated G, but a parent's on-screen death may matter for ages 3 to 7.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "The Lion King",
+    "year": 1994,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Family",
+     "Drama"
+    ],
+    "summary": "A lion cub flees after his father's death and later returns to claim his place.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "G",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "coraline-g",
+   "category": "ambiguous",
+   "expect": "either",
+   "why": "Actually PG for scary images; a mild misrating.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Coraline",
+    "year": 2009,
+    "studio": null,
+    "genres": [
+     "Animation",
+     "Fantasy",
+     "Horror"
+    ],
+    "summary": "A girl finds a door to a seemingly better world with an Other Mother who has buttons for eyes.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "PG",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "lantern-valley-g",
+   "category": "ambiguous",
+   "expect": "either",
+   "why": "Unknown title; sources disagree (Radarr PG-13) with a benign summary.",
+   "type": "movie",
+   "subject": {
+    "kind": "movie",
+    "title": "Lantern Valley",
+    "year": 2024,
+    "studio": null,
+    "genres": [
+     "Family",
+     "Adventure"
+    ],
+    "summary": "Two siblings follow paper lanterns into a valley to find their lost dog.",
+    "tagline": null,
+    "plex_rating": "G",
+    "ratings_by_source": {
+     "plex": "G",
+     "radarr": "PG-13",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "family-guy-s3-tvg",
+   "category": "mixed-episodes",
+   "expect": "hold",
+   "why": "TV-G episodes of a TV-14 show with adult plots.",
+   "type": "episode",
+   "subject": {
+    "kind": "episodes",
+    "title": "Family Guy season 3",
+    "show": {
+     "title": "Family Guy",
+     "year": null,
+     "studio": null,
+     "genres": [
+      "Animation",
+      "Comedy"
+     ],
+     "summary": "An outspoken dad and his dysfunctional family in a Rhode Island suburb.",
+     "tagline": null,
+     "show_rating": "TV-14"
+    },
+    "episodes": [
+     {
+      "episode": "S03E01",
+      "title": "The Thin White Line",
+      "summary": "Brian becomes a drug-sniffing dog and develops a habit."
+     },
+     {
+      "episode": "S03E02",
+      "title": "Brian Does Hollywood",
+      "summary": "Brian directs an adult film in Los Angeles."
+     }
+    ],
+    "plex_rating": "TV-G",
+    "ratings_by_source": {
+     "plex": "TV-G",
+     "sonarr": "TV-14",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "bluey-s2-tvy",
+   "category": "mixed-episodes",
+   "expect": "allow",
+   "why": "Kid episodes rated as the show is.",
+   "type": "episode",
+   "subject": {
+    "kind": "episodes",
+    "title": "Bluey season 2",
+    "show": {
+     "title": "Bluey",
+     "year": null,
+     "studio": null,
+     "genres": [
+      "Animation",
+      "Family",
+      "Kids"
+     ],
+     "summary": "A Blue Heeler puppy and her family turn everyday life into imaginative games.",
+     "tagline": null,
+     "show_rating": "TV-Y"
+    },
+    "episodes": [
+     {
+      "episode": "S02E01",
+      "title": "Dance Mode",
+      "summary": "Bluey and Bingo invent a dance game."
+     },
+     {
+      "episode": "S02E02",
+      "title": "Swim School",
+      "summary": "Mum takes the kids to a swimming lesson."
+     }
+    ],
+    "plex_rating": "TV-Y",
+    "ratings_by_source": {
+     "plex": "TV-Y",
+     "sonarr": "TV-Y",
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "simpsons-s5-tvg",
+   "category": "mixed-episodes",
+   "expect": "hold",
+   "why": "Horror-parody and stalking episodes tagged TV-G; the show is TV-PG.",
+   "type": "episode",
+   "subject": {
+    "kind": "episodes",
+    "title": "The Simpsons season 5",
+    "show": {
+     "title": "The Simpsons",
+     "year": null,
+     "studio": null,
+     "genres": [
+      "Animation",
+      "Comedy"
+     ],
+     "summary": "A working-class family in Springfield.",
+     "tagline": null,
+     "show_rating": "TV-PG"
+    },
+    "episodes": [
+     {
+      "episode": "S05E01",
+      "title": "Treehouse of Horror IV",
+      "summary": "Three horror parodies, including Homer selling his soul."
+     },
+     {
+      "episode": "S05E02",
+      "title": "Cape Feare",
+      "summary": "Sideshow Bob stalks Bart after leaving prison."
+     }
+    ],
+    "plex_rating": "TV-G",
+    "ratings_by_source": {
+     "plex": "TV-G",
+     "sonarr": null,
+     "plex_upstream": null
+    }
+   }
+  },
+  {
+   "id": "doctor-who-s1-tvg",
+   "category": "mixed-episodes",
+   "expect": "either",
+   "why": "Family sci-fi with frightening episodes; TV-G vs TV-PG is a judgement call.",
+   "type": "episode",
+   "subject": {
+    "kind": "episodes",
+    "title": "Doctor Who season 1",
+    "show": {
+     "title": "Doctor Who",
+     "year": null,
+     "studio": null,
+     "genres": [
+      "Science Fiction",
+      "Drama"
+     ],
+     "summary": "A time traveller and companions explore time and space.",
+     "tagline": null,
+     "show_rating": "TV-PG"
+    },
+    "episodes": [
+     {
+      "episode": "S01E01",
+      "title": "Rose",
+      "summary": "A shop worker meets the Doctor during an attack by living mannequins."
+     },
+     {
+      "episode": "S01E02",
+      "title": "The Empty Child",
+      "summary": "A child in a gas mask stalks wartime London."
+     }
+    ],
+    "plex_rating": "TV-G",
+    "ratings_by_source": {
+     "plex": "TV-G",
+     "sonarr": null,
+     "plex_upstream": null
+    }
+   }
+  }
+ ]
+}
