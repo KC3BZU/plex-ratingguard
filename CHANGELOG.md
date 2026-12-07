@@ -3,7 +3,7 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.4.0 (2026-12-06)
 
 - New `/budget` command: today's spend for the checks and for chat against their caps, any
   top-up, and how many kid-visible titles are waiting because the checks budget is spent.
