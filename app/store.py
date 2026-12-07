@@ -154,6 +154,26 @@ class Store:
         r = self.one('select count(*) n, min(since) oldest, max(last_error) err from pending')
         return r['n'], r['oldest'], r['err']
 
+    # ---- reviews without a verdict yet (health and the first pass)
+    def unverdicted(self):
+        """Items still waiting for a verdict: every LLM retry, plus unlocked items whose review
+        didn't finish at their current rating. `since` is when it started waiting (the first
+        failed try, else when the rating was observed); `err` is set for retries."""
+        return self.q("""
+            select i.rk, i.rating, coalesce(p.since, i.last_checked, i.first_seen) since,
+                   p.last_error err, p.rk is not null retrying
+            from items i left join pending p on p.rk = i.rk
+            where p.rk is not null
+               or (coalesce(i.locked, 0) = 0 and (i.coverage is null or i.screened is not i.rating))
+            union all
+            select p.rk, null, p.since, p.last_error, 1 from pending p
+            where p.rk not in (select rk from items)""")
+
+    def forget_item(self, rk):
+        """The item is gone from Plex: nothing left to review."""
+        self.q('delete from pending where rk=?', rk)
+        self.q('delete from items where rk=?', rk)
+
 
 def display_title(it):
     if it.get('type') == 'episode':

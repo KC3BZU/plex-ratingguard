@@ -4,7 +4,7 @@
 
 <h1 align="center">ratingguard</h1>
 
-<p align="center"><b>Catches wrong age ratings in Plex before a kid profile shows them,<br>
+<p align="center"><b>Catches wrong age ratings in Plex minutes after they land and pulls them off the kid profile,<br>
 and lets you manage what the kids can watch by chatting with a Telegram bot.</b></p>
 
 <p align="center">
@@ -23,7 +23,8 @@ or deciding which borderline titles the kids may see, means digging through Plex
 
 ratingguard is a small container that does two jobs:
 
-- **Screens every new or refreshed title automatically**, and holds anything rated too loosely.
+- **Screens every new or refreshed title automatically**, shortly after Plex adds or updates it,
+  and holds anything rated too loosely.
 - **Gives you a Telegram bot** to approve or undo holds, check on things, and curate the kids'
   library in plain language ("which of our PG movies would suit a 5 year old?"). Nothing
   changes until you tap a button.
@@ -31,7 +32,7 @@ ratingguard is a small container that does two jobs:
 ## Automatic screening
 
 ratingguard listens to Plex's live event stream and checks each new or refreshed movie, show
-and episode:
+and episode after Plex has saved it:
 
 1. **Rules (free).** Flags a rating that loosened since it was last seen, that is looser than
    Sonarr's or Radarr's certification or Plex's own upstream metadata, or an episode rated
@@ -46,6 +47,15 @@ the label `ratingguard-held`, and sends you a Telegram message with **Allow orig
 **Keep held** buttons. Everything is a metadata edit: nothing restarts Plex, rescans a library
 or interrupts playback.
 
+**When it runs.** This is screening *after* the fact, not a gate in front of Plex. Plex adds or
+re-rates a title first and tells ratingguard afterwards; ratingguard waits `DEBOUNCE_SECONDS`
+(60 by default, so a burst of metadata updates is checked once), then runs the checks; the
+deep check may search the web and take a few minutes. Until a hold lands, the title is visible
+to kid profiles with whatever rating Plex gave it. A wrong rating is usually pulled within
+minutes, which makes ratingguard a strong safety net, but not a guarantee. If
+you need nothing to be visible until it is approved, see
+[Approval before anything is visible](#approval-before-anything-is-visible).
+
 How the screening behaves:
 
 - **It only ever tightens.** The automatic checks can raise a rating (a hold) but never lower
@@ -56,8 +66,12 @@ How the screening behaves:
 - **Your decisions win.** A locked Content Rating (set in Plex's Edit screen, or through the
   bot) is never touched or re-checked. A locked show rating covers its episodes. That lock is
   the allow-list.
-- **Fails open.** If the API is down, out of budget or refuses, the title keeps its rating and
-  is retried later; a health file and `/status` report the problem.
+- **Fails open.** A title stays visible with its current rating, unscreened by the model checks,
+  while: the Anthropic API is down, overloaded or returns an error; the model refuses or answers
+  badly; the daily budget (or the first pass's allowance) is spent; or the API key is rejected.
+  The free rules still run. The title is retried every `LLM_RETRY_MINUTES` (30) and on the next
+  sweep. `/status` and `health.json` show how many kid-visible titles are waiting for a verdict,
+  for how long, and why (see [Monitoring](#monitoring)).
 - **Report-only mode** (`REPORT_ONLY=1`, the default) sends the same findings with *Allow as is*
   and *Hold now* buttons but changes nothing on its own. Start there.
 - **Cost is capped.** A daily budget (estimated from token use) stops the model checks, not
@@ -100,12 +114,38 @@ a decision.</td>
   again. Chat has its own daily budget.
 - **Decide on holds.** *Allow original* restores the rating and locks it so it won't be held
   again; *Keep held* records your decision.
-- `/status`: health, holds waiting for a decision, today's API spend.
+- `/status`: health, holds waiting for a decision, kid-visible titles still waiting for a
+  verdict (how many, the oldest, and why), first-pass progress, today's API spend.
 - `/review`: re-sends report-only findings that a kid profile can still see, with buttons.
 - `/new`: starts a fresh chat conversation.
 
 Without Telegram, ratingguard still screens and holds titles and logs what it did, but you
 can't approve, undo or chat from your phone.
+
+### Approval before anything is visible
+
+ratingguard reacts after Plex has published a title. If your household needs a parent to approve
+each title *before* a kid profile can see it, let Plex enforce that, and keep ratingguard as the
+check on what does get through:
+
+- **A staging library.** Point downloads (Sonarr/Radarr root folders) at a library that is not
+  shared with the kid profile, e.g. "New Movies". Move a title into the kids' library (or the
+  shared one) once you're happy with it. Nothing reaches the kid profile until you move it.
+- **Label-based access** (needs Plex Pass on the server owner's account). In Plex, under
+  Settings > Manage Library Access (Plex Home) > the kid > Restrictions, set the restriction
+  profile to *None* (rating and label restrictions can only be edited then), keep a maximum
+  rating, and under *Allow Labels* for movies and TV enter a label such as `kids-approved`.
+  Titles without that label stay hidden from the profile, so a new arrival is invisible until
+  you add the label (Edit > Tags > Labels, on the movie or the show). Plex's
+  [sharing restrictions](https://support.plex.tv/articles/204232573-restricting-the-shares/)
+  and [parental controls](https://support.plex.tv/articles/parental-controls/) articles describe
+  the options. Plex users have reported label restrictions not covering collections on Home and
+  library *Folder* views being turned off, so sign in as the kid profile and check what it
+  sees before you rely on it.
+
+ratingguard works alongside either: a hold still writes a stricter rating and the
+`ratingguard-held` label, and a title a parent allows through chat gets `ratingguard-allowed`
+(which you could list as an allowed label too).
 
 > ratingguard is a safety net, not a parental-control system. Language models make mistakes,
 > ratings systems differ between countries, and nothing replaces knowing what your kids watch.
@@ -247,8 +287,40 @@ over your library. In report-only mode, findings arrive in Telegram with *Allow 
 *Hold now* buttons and nothing changes on its own. Once they look right, set `REPORT_ONLY=0`
 and recreate the container.
 
-The image has a Docker `HEALTHCHECK`, and `/data/health.json` names any problem (Plex stream
-down, API key rejected, checks failing) for monitoring tools like Uptime Kuma.
+The first pass ends, with a Telegram message, once every title it found has a verdict. Titles
+deferred because the API failed or the budget ran out keep it open until their retries finish;
+the one-time allowance (`BACKFILL_BUDGET_USD`) stays available until then, and what it has paid
+for is recorded, so a restart or a new day never grants it again. `/status` shows the pass's
+checked, deferred and outstanding counts.
+
+## Monitoring
+
+The image has a Docker `HEALTHCHECK`, and `/data/health.json` is rewritten every few seconds for
+monitoring tools like Uptime Kuma:
+
+```json
+{"ok": true, "problems": [], "unhealthy_since": null, "report_only": true, "open_holds": 0,
+ "spent_today_usd": 0.12,
+ "screening": {"state": "pending", "waiting": 2, "oldest_seconds": 140, "reason": "provider error",
+               "detail": "gate 1 API error: ...", "by_reason": {"provider error": 2}, "queued": 0,
+               "degraded_after_minutes": 15},
+ "first_pass": {"state": "done", "finished_at": 1796536800, "allowance_usd": 4.0,
+                "allowance_used_usd": 1.37}}
+```
+
+- `ok` / `problems`: Plex stream down, sweep failing, a credential rejected, model checks
+  failing for over an hour, or a kid-visible title no rating can hide. Alert on these.
+- `screening`: kid-visible titles (by the rating Plex shows now) that are still waiting for a
+  verdict. `reason` is the oldest one's: `provider error`, `budget spent`, `queued` (about to
+  be checked) or `awaiting recheck` (a check was interrupted; the next sweep redoes it). `state`
+  is `ok`, `pending`, or `degraded` once the oldest has waited `SCREENING_DEGRADED_MINUTES`
+  (15). Brand-new titles in their debounce aren't counted (`queued` is the debounce queue).
+- `degraded` does **not** set `ok` to false or add a problem: a short API outage or a spent
+  budget is expected now and then, and a watcher of `ok` shouldn't fire on it. Waiting retries
+  become a problem through the existing rule, after an hour. Alert on `screening.state` if you
+  want to know sooner.
+- `first_pass`: `running` (with `completed`, `deferred`, `outstanding` and `queued` counts),
+  `done`, or `not started`, and how much of the one-time allowance was used.
 
 ## Updating
 
@@ -290,7 +362,7 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `SEARCH_DOMAINS` | `commonsensemedia.org,imdb.com` | Sites the deep check may search. Empty = no web search. |
 | `FALLBACKS` | `default` | Server-side model fallback for the deep check. Empty = off. |
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
-| `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass. |
+| `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
 | `CHAT_IDLE_MINUTES` | `30` | Chat forgets the conversation after this long. |
 | `USAGE_KEEP_DAYS` | `90` | Days of `usage.jsonl` records to keep. |
@@ -298,9 +370,10 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `SWEEP_HOURS` | `6` | Full-library safety-net sweep; Plex's event stream does the real work. |
 | `DEBOUNCE_SECONDS` | `60` | Wait after an event before checking. |
 | `LLM_RETRY_MINUTES` | `30` | Retry delay when a model check fails. |
+| `SCREENING_DEGRADED_MINUTES` | `15` | Kid-visible titles waiting this long for a verdict make `screening.state` `degraded` (not `ok: false`). |
 | `PLEX_CLIENT_ID` | generated | Plex device identity; kept in `/data` if not set. |
 | `DATA_DIR` | `/data` | |
-| `HEALTH_FILE` | `/data/health.json` | `{"ok": bool, "problems": [...], ...}`, rewritten every few seconds. |
+| `HEALTH_FILE` | `/data/health.json` | `{"ok": bool, "problems": [...], "screening": {...}, ...}`, rewritten every few seconds ([Monitoring](#monitoring)). |
 
 Plain `http://` URLs for Plex, Sonarr and Radarr are fine on a trusted home LAN; `https://`
 works too, with certificate checks. Requests that carry the Plex token or an API key never

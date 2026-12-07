@@ -86,7 +86,7 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ vars.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}
-          short-description: Catches wrong age ratings in Plex before a kid profile shows them
+          short-description: Screens Plex age ratings after each add or refresh and pulls wrong ones off kid profiles
           enable-url-completion: true
 
   release:

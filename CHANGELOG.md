@@ -3,6 +3,20 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- The README describes screening as what it is: checks run after Plex adds or refreshes a
+  title, after `DEBOUNCE_SECONDS`, and fail open (title stays visible) while the API is
+  unavailable or the budget is spent. New section on Plex-native approval (a staging library,
+  or *Allow Labels*) for households that need it before anything is visible (#12).
+- `health.json` and `/status` gain a `screening` block: kid-visible titles waiting for a verdict,
+  the oldest one's age and the reason, `degraded` after `SCREENING_DEGRADED_MINUTES` (15).
+  `ok` and `problems` are unchanged, so existing monitors don't start alerting (#12).
+- The first pass stays open until every title it found has a verdict, including checks
+  deferred by an API error or a spent budget. Its one-time allowance is kept until then, and
+  what it has paid for is recorded, so a restart or a new day doesn't grant it again.
+  `health.json` (`first_pass`) and `/status` show checked, deferred and outstanding counts (#9).
+
 ## 0.2.0 (2026-12-06)
 
 Security and correctness fixes from a review of 0.1. Existing installs: read the changes below
