@@ -118,6 +118,17 @@ a decision.</td>
   verdict (how many, the oldest, and why), first-pass progress, today's API spend.
 - `/review`: re-sends report-only findings that a kid profile can still see, with buttons.
 - `/new`: starts a fresh chat conversation.
+- `/budget`: today's spend for the checks and for chat against their caps, any top-up, and how
+  many kid-visible titles are waiting because the checks budget is spent.
+  Admins (`TELEGRAM_ADMIN_USERS`) can raise today's cap: `/budget +2` (checks) or
+  `/budget chat +1` (chat), or tap **+$1 today** / **+$2 today**. A top-up counts for that day
+  only (it survives a restart and is gone at midnight), is capped by `BUDGET_TOPUP_MAX_USD`
+  per budget per day, and is written to `audit.jsonl`. Checks that were waiting for budget run
+  right away. Spend is never reset.
+
+When the checks budget runs out, admins get one message that day saying how many kid-visible
+titles are waiting, with the same buttons; likewise when chat hits its cap. At
+`BUDGET_WARN_PERCENT` of a cap they get a heads-up first, also once a day.
 
 Without Telegram, ratingguard still screens and holds titles and logs what it did, but you
 can't approve, undo or chat from your phone.
@@ -355,6 +366,7 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `KID_AGES` | `3 to 7` | Who the kid profile is for, as described to the models. |
 | `REPORT_ONLY` | `1` | `0` = hold for real. |
 | `TELEGRAM_ALLOWED_USERS` | | `id:Name,id:Name`. Everyone else is ignored. |
+| `TELEGRAM_ADMIN_USERS` | first id in `TELEGRAM_ALLOWED_USERS` | `id,id`. May top up today's budget (`/budget +N`, buttons) and get budget notices. Must also be allowed users. |
 | `SONARR_URL`, `RADARR_URL` | | Empty = skip that comparison. |
 | `LIGHT_MODEL` | `claude-haiku-5-5` | Quick check. |
 | `DEEP_MODEL` / `DEEP_EFFORT` | `claude-opus-5-5` / `medium` | Deep check. |
@@ -364,6 +376,8 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
+| `BUDGET_TOPUP_MAX_USD` | `5.00` | Most admins can add to one budget (checks or chat) in one day with `/budget +N`. |
+| `BUDGET_WARN_PERCENT` | `80` | Heads-up to admins, once a day per budget, at this share of the cap. `0` = off. |
 | `CHAT_IDLE_MINUTES` | `30` | Chat forgets the conversation after this long. |
 | `USAGE_KEEP_DAYS` | `90` | Days of `usage.jsonl` records to keep. |
 | `GATE1_MIN_CONFIDENCE` | `0.6` | Quick-check confidence needed to hold. |
@@ -403,7 +417,8 @@ Everything is in the `/data` volume:
   Plex, so ratingguard keeps it until you delete or rotate it yourself; it holds no chat text.
 - `usage.jsonl`: one line per model call, for the daily spend caps: time, day, check
   (`light`, `deep` or `chat`), model, token counts and estimated cost. Automatic checks also
-  record the title they checked. Chat records hold only a random request id, never what you
+  record the title they checked. A `/budget` top-up is a `topup` line with the budget and
+  amount (not spend). Chat records hold only a random request id, never what you
   wrote. Lines older than `USAGE_KEEP_DAYS` (default 90) are removed at startup and at
   midnight.
 - `ratingguard.db`: titles seen, holds and proposed changes. Chat conversations are kept in

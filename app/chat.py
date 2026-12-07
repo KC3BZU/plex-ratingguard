@@ -124,8 +124,7 @@ class Chat:
         for _ in range(MAX_STEPS):
             if ledger.chat_remaining() <= 0:
                 self.convs.pop(chat_id, None)
-                return self._say(chat_id, f"Today's chat budget (${ledger.chat_budget:.2f}) is used up. "
-                                          'It resets at midnight; the automatic checks are unaffected.')
+                return self.g.chat_budget_spent(chat_id)
             self._typing(chat_id)
             try:
                 resp = self.g.checker.client.messages.create(

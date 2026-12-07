@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -99,6 +100,17 @@ for part in os.environ.get('TELEGRAM_ALLOWED_USERS', '').replace(' ', '').split(
     if part:
         uid, _, name = part.partition(':')
         USERS[int(uid)] = name or uid
+# Who may top up today's budget with /budget +N: TELEGRAM_ADMIN_USERS ("id,id"; ":Name" is
+# ignored), else the first allowlisted user. An admin must also be in TELEGRAM_ALLOWED_USERS.
+ADMINS = {int(p.partition(':')[0]) for p in
+          os.environ.get('TELEGRAM_ADMIN_USERS', '').replace(' ', '').split(',') if p}
+if not ADMINS and USERS:
+    ADMINS = {next(iter(USERS))}
+# Heads-up to admins once a day when a budget is this far used; 0 = off.
+BUDGET_WARN_PERCENT = float(os.environ.get('BUDGET_WARN_PERCENT', '80'))
+BUDGET_BUTTONS = (1, 2)   # top-up buttons, USD
+BUDGET_USAGE = ('/budget shows today\'s spend. Admins can add to today\'s cap: /budget +2 '
+                '(checks) or /budget chat +1 (chat).')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 log = logging.getLogger('ratingguard')
@@ -193,6 +205,8 @@ class Guard:
         self.kid_ratings = KID_RATINGS
         self.chat = chat.Chat(self)
         self.fps = {}     # rk -> review-input fingerprint for done() (set by process())
+        self.budget_hit = False
+        self.notice_lock = threading.Lock()
         for rk in self.store.pending_hold_rks():   # a hold a restart interrupted: resume it
             self.enqueue(rk, delay=0)
 
@@ -313,6 +327,7 @@ class Guard:
                     self.sync_allowance()
             elif self.backfilling and not self.queue and not self.sweeping:
                 self.finish_first_pass()
+            self.budget_watch()
             self.write_health()
             self.stop.wait(5)
 
@@ -373,6 +388,7 @@ class Guard:
         self.resume_holds()
         unwritten = set(self.store.pending_hold_rks())   # a hold still owes these a Plex write
         self.fps = {}     # rk -> fingerprint of its review inputs, recorded by done()
+        self.budget_hit = False   # set by llm_check when a check is deferred for budget
         shows = {}
 
         def show_of(it):
@@ -460,6 +476,8 @@ class Guard:
             # Bounded batches: a verdict only ever covers episodes the model was shown.
             for i in range(0, len(members), EPISODE_BATCH):
                 self.llm_check(members[i:i + EPISODE_BATCH], show)
+        if self.budget_hit:
+            self.checks_budget_spent()   # after the batch, so the count includes all of it
 
     # ---- evidence + rules
 
@@ -554,6 +572,8 @@ class Guard:
             log.warning('LLM unavailable for %s: %s (fail open, retry in %d min)', name, e, RETRY_MINUTES)
             for i in items:
                 self.store.add_pending(i['ratingKey'], str(e)[:300], RETRY_MINUTES * 60)
+            if isinstance(e, llm.BudgetSpent):
+                self.budget_hit = True
 
     def done(self, items, coverage='full'):
         for i in items:
@@ -842,6 +862,8 @@ class Guard:
         if ((cq.get('message') or {}).get('chat') or {}).get('id') not in USERS:
             return answer('Not allowed here.')
         kind, _, hid = (cq.get('data') or '').partition(':')
+        if kind == 'budget':
+            return self.on_budget_button(cq, uid, hid, answer)
         if kind in ('apply', 'skip'):
             return self.on_proposal(cq, who, kind, hid, answer)
         h = self.store.hold(int(hid)) if hid.isdigit() else None
@@ -999,6 +1021,157 @@ class Guard:
         lines += [f'⚠️ {p}' for p in h['problems']]
         return '\n'.join(lines)
 
+    # ---- /budget: today's spend, an admin's top-up for today, and notices when a budget runs out
+
+    def budget_text(self):
+        b = self.checker.ledger.snapshot()
+        sc = self.screening(self.store.unverdicted(), time.time())
+
+        def line(name, spent, cap, topup):
+            extra = f' + ${topup:.2f} top-up' if topup else ''
+            return (f'{name}: ${spent:.3f} spent of ${cap:.2f}{extra}, '
+                    f'${max(0.0, cap + topup - spent):.3f} left')
+        lines = [f"Budget for {b['day']} (resets at midnight):",
+                 line('Checks', b['checks_spent'], b['checks_budget'], b['checks_topup']),
+                 line('Chat', b['chat_spent'], b['chat_budget'], b['chat_topup'])]
+        if self.backfilling and self.checker.extra_budget:
+            lines.append(f'First-pass allowance on top: ${self.checker.extra_budget:.2f}')
+        lines.append('Kid-visible items waiting because the budget is spent: '
+                     f"{sc['by_reason'].get('budget spent', 0)}")
+        lines.append(f"Admins can top up today only: /budget +N or /budget chat +N "
+                     f"(up to ${b['topup_max']:.2f} per budget per day).")
+        return '\n'.join(lines), b['day']
+
+    def budget_buttons(self, which, day):
+        """Top-up buttons; the day is in the data, so a tap after midnight is refused."""
+        label = '' if which == 'checks' else ' chat'
+        return [[{'text': f'+${n}{label} today', 'callback_data': f'budget:{which}:+{n}:{day}'}
+                 for n in BUDGET_BUTTONS]]
+
+    def budget_command(self, uid, args):
+        """/budget [chat] [+N] -> (reply, buttons). Showing is for any allowlisted user (admins
+        also get top-up buttons); a top-up is admin-only."""
+        if not args:
+            text, day = self.budget_text()
+            return text, (self.budget_buttons('checks', day) if uid in ADMINS else None)
+        which = 'checks'
+        if args[0].lower() == 'chat':
+            which, args = 'chat', args[1:]
+        amount = args[0] if len(args) == 1 else ''
+        if not re.fullmatch(r'\+\$?\d{1,4}(\.\d{1,2})?', amount):
+            return BUDGET_USAGE, None
+        return self.topup(uid, which, amount)[1], None
+
+    def topup(self, uid, which, amount):
+        """Admin top-up of today's 'checks' or 'chat' budget by amount ('+2', '+$2.50').
+        Returns (ok, reply). Budget-deferred checks are requeued to run now."""
+        if uid not in ADMINS:
+            return False, 'Sorry, only an admin can top up the budget. /budget shows today\'s spend.'
+        usd = round(float(amount.lstrip('+$')), 2)
+        try:
+            day, total = self.checker.ledger.topup(which, usd)
+        except ValueError as e:
+            return False, f'No top-up: {e}'
+        requeued = []
+        if which == 'checks':
+            # Budget-deferred checks run now instead of at their retry time.
+            requeued = self.store.requeue_pending(llm.BUDGET_SPENT.split('$')[0])
+            for rk in requeued:
+                self.enqueue(rk, delay=0)
+        audit(action='budget-topup', by=USERS.get(uid, str(uid)), user_id=uid, budget=which,
+              usd=usd, day=day, topup_today=round(total, 2), requeued=len(requeued))
+        led = self.checker.ledger
+        left = led.remaining() if which == 'checks' else led.chat_remaining()
+        msg = (f"Added ${usd:.2f} to today's {which} budget ({day} only). "
+               f'Remaining today: ${max(0.0, left):.3f}.')
+        if requeued:
+            msg += f' {len(requeued)} deferred check(s) requeued now.'
+        return True, msg
+
+    def on_budget_button(self, cq, uid, data, answer):
+        """budget:<checks|chat>:+N:<day>. Admin only, in their own private chat, same day."""
+        which, amount, day = (data.split(':') + ['', '', ''])[:3]
+        msg = cq.get('message') or {}
+        if (msg.get('chat') or {}).get('id') != uid or uid not in ADMINS:
+            return answer('Only an admin can top up the budget.')
+        if which not in ('checks', 'chat') or not re.fullmatch(r'\+\d{1,2}', amount):
+            return answer('Unknown button.')
+        today = self.checker.ledger.snapshot()['day']
+        if day != today:
+            return answer(f'That button was for {day}; budgets reset at midnight. Send /budget.')
+        ok, reply = self.topup(uid, which, amount)
+        answer(reply[:190])
+        if msg.get('message_id'):
+            # Keep the buttons after a top-up so another tap adds more; the limit still applies.
+            self.tg.edit(msg['chat']['id'], msg['message_id'],
+                         f"{msg.get('text', '')}\n\n{'✅' if ok else '⚠️'} {reply}",
+                         self.budget_buttons(which, today) if ok else None)
+
+    def notify_admins(self, text, buttons=None, skip=None):
+        if not self.tg:
+            log.info('NOTIFY admins %s', text.replace('\n', ' | '))
+            return
+        for uid in ADMINS:
+            if uid in USERS and uid != skip:
+                try:
+                    self.tg.send(uid, text, buttons)
+                except Exception as e:
+                    log.warning('telegram send failed: %s', e)
+
+    def once_today(self, key):
+        """True the first time per day (kept in meta, so a restart doesn't repeat it)."""
+        day = self.checker.ledger.snapshot()['day']
+        with self.notice_lock:
+            if self.store.meta(key) == day:
+                return False
+            self.store.set_meta(key, day)
+            return True
+
+    def checks_budget_spent(self):
+        """A check was just deferred for budget: tell admins, once a day."""
+        if not self.once_today('budget_notice:checks'):
+            return
+        b = self.checker.ledger.snapshot()
+        self.store.set_meta('budget_warn:checks', b['day'])
+        n = self.screening(self.store.unverdicted(), time.time())['waiting']
+        self.notify_admins(f"Today's check budget (${b['checks_budget'] + b['checks_topup']:.2f}) is "
+                           f'used up; {n} kid-visible title(s) are waiting (they stay visible until '
+                           'checked). Add more for today?', self.budget_buttons('checks', b['day']))
+
+    def chat_budget_spent(self, chat_id):
+        """Chat hit its cap: the reply says how to top up (with buttons for an admin), and
+        the other admins hear about it once a day."""
+        b = self.checker.ledger.snapshot()
+        cap = b['chat_budget'] + b['chat_topup']
+        admin = chat_id in ADMINS
+        self.tg.send(chat_id, f"Today's chat budget (${cap:.2f}) is used up. It resets at midnight; "
+                              'the automatic checks are unaffected. '
+                     + ('Add more for today?' if admin else
+                        'An admin can add more for today with /budget chat +N.'),
+                     self.budget_buttons('chat', b['day']) if admin else None)
+        if self.once_today('budget_notice:chat'):
+            self.store.set_meta('budget_warn:chat', b['day'])
+            self.notify_admins(f"Today's chat budget (${cap:.2f}) is used up. Add more for today?",
+                               self.budget_buttons('chat', b['day']), skip=chat_id)
+
+    def budget_watch(self):
+        """Heads-up to admins, once a day per budget, at BUDGET_WARN_PERCENT of the cap (top-up
+        included). Skipped if that budget's used-up notice already went out today."""
+        if BUDGET_WARN_PERCENT <= 0:
+            return
+        b = self.checker.ledger.snapshot()
+        for which, name in (('checks', 'check'), ('chat', 'chat')):
+            cap = b[f'{which}_budget'] + b[f'{which}_topup']
+            spent = b[f'{which}_spent']
+            # At or past the cap the used-up notice speaks, when something has to wait.
+            if cap <= 0 or not cap * BUDGET_WARN_PERCENT / 100 <= spent < cap:
+                continue
+            if self.store.meta(f'budget_notice:{which}') == b['day']:
+                continue
+            if self.once_today(f'budget_warn:{which}'):
+                self.notify_admins(f"Heads-up: today's {name} budget is {spent / cap:.0%} used "
+                                   f'(${spent:.2f} of ${cap:.2f}). /budget for details.')
+
     def telegram_loop(self):
         # The bot only answers allowlisted users in their private chat with it: replies, chat
         # history and buttons never land in a group, even one an allowlisted user is in.
@@ -1014,6 +1187,7 @@ class Guard:
             self.tg.call('setMyCommands', commands=[
                 {'command': 'status', 'description': 'Health, holds, spend'},
                 {'command': 'review', 'description': 'Findings waiting for allow or hold'},
+                {'command': 'budget', 'description': "Today's spend; admins: /budget +N to top up"},
                 {'command': 'new', 'description': 'Start a fresh chat conversation'}])
         except Exception as e:
             log.warning('setMyCommands: %s', e)
@@ -1047,6 +1221,8 @@ class Guard:
                         text = (m.get('text') or '').strip()
                         if text.startswith('/review'):
                             self.review(m['chat']['id'])
+                        elif (text.split() or [''])[0].split('@')[0] == '/budget':
+                            self.tg.send(m['chat']['id'], *self.budget_command(uid, text.split()[1:]))
                         elif text.startswith('/status') or text == '/start' or not text:
                             self.tg.send(m['chat']['id'], self.status_text())
                         else:
