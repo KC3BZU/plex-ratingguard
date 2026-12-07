@@ -3,7 +3,7 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.3.0 (2026-12-06)
 
 - The README describes screening as what it is: checks run after Plex adds or refreshes a
   title, after `DEBOUNCE_SECONDS`, and fail open (title stays visible) while the API is
