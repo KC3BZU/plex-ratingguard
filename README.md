@@ -434,8 +434,8 @@ answer is checked locally before it can clear or hold a title, whichever model w
 - A server counts as on your own network when its address is a private or loopback IP, a
   Docker service name, or ends in `.local`, `.lan`, `.internal` or `.home.arpa`.
 - Server-side fallback is a Claude API feature. On other providers a failed check is retried
-  later, as after any outage. A small local model will make weaker calls than Claude: start
-  with `REPORT_ONLY=1` and compare.
+  later, as after any outage. A small local model will make weaker calls than Claude: run the
+  [evaluation](#evaluating-a-model) first, then start with `REPORT_ONLY=1` and compare.
 - Changing the provider, or turning `DEEP_SEARCH` off, re-reviews a kid-visible title the next
   time it's touched, as any other change to the review settings does.
 
@@ -460,6 +460,29 @@ Claude in Amazon Bedrock with a Bedrock API key:
       - AWS_BEARER_TOKEN_BEDROCK=        # Bedrock console > API keys
       - DEEP_SEARCH=off
 ```
+
+### Evaluating a model
+
+Before trusting a new provider or model, run it on the evaluation catalog: 21 kid-visible
+titles in `app/eval/catalog.json`, each with the outcome a parent would want. Some are
+misrated (an R film tagged G, adult cartoons tagged TV-Y), some are right as rated, some are
+episode batches that are darker than their rating, and four are judgement calls that are
+reported but not scored. Each runs through the same quick and deep checks as the guard, with
+the same thresholds. Nothing is written to Plex.
+
+```sh
+docker compose run --rm ratingguard evaluate --live
+```
+
+This uses your configured provider and models and costs real money, roughly a dollar
+with the default models (`--budget` caps it, default $2; the spend isn't counted in the
+bot's daily budget). The report lists missed holds (should have held, allowed), unnecessary
+holds, verdicts that were unavailable (errors, refusals, malformed or cut-off answers), and
+whether the deep check could search. It exits with status 1 if anything was missed. Add
+`--json` for the full results.
+
+Without `--live` it plays recorded answers back through every backend's adapter, offline and
+free, including injected faults that must end as unavailable. The tests run it this way.
 
 ## How a hold looks in Plex
 
