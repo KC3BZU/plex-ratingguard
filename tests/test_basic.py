@@ -273,14 +273,14 @@ def test_failure_after_preparation_is_screened_on_retry(env):
     rg, g = guard([movie], verdict='hold')
     g.plex.fail_set = True
     rg.REPORT_ONLY = False
-    with pytest.raises(RuntimeError):     # worker() would requeue
-        g.process(['m'])
+    g.process(['m'])                      # the hold's Plex write fails (#8: kept as pending work)
     row = g.store.item('m')
     assert row['rating'] == 'G' and row['coverage'] is None   # baseline moved, review still owed
     assert not g.store.due_pending()      # not an LLM retry, so health stays quiet
+    assert g.store.pending_hold_rks() == ['m']
     g.plex.fail_set = False
-    g.process(['m'])                      # same rating, still reviewed
-    assert len(g.checker.subjects) == 2
+    g.process(['m'])                      # same rating: the pending hold is finished
+    assert len(g.checker.subjects) == 1   # the verdict stands; no second review
     assert not rg.kid_visible(g.plex.item('m')['contentRating'])   # held on the retry
 
 

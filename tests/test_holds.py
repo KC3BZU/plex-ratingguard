@@ -3,6 +3,7 @@
 Plex and Telegram are fakes; nothing leaves the process.
 """
 import copy
+import json
 import importlib
 import os
 import sqlite3
@@ -279,3 +280,108 @@ def test_proposals_migration(tmp_path):
     s = store.Store(path)
     assert s.proposal(1)['old_locked'] is None
     store.Store(path)                                              # idempotent
+
+
+# ---------------------------------------------------------------- #8 partial holds
+
+class FlakyPlex(FakePlex):
+    """set_rating raises once for each rk in fail_on (a Plex 500 between edits)."""
+    def __init__(self, items, upstream=None, fail_on=()):
+        super().__init__(items, upstream)
+        self.fail_on = set(fail_on)
+
+    def set_rating(self, item, rating, add_label=None, remove_label=None):
+        if item['ratingKey'] in self.fail_on:
+            self.fail_on.discard(item['ratingKey'])
+            raise RuntimeError('plex 500')
+        super().set_rating(item, rating, add_label, remove_label)
+
+
+def partial(mk):
+    """A kid-rated show whose rules hold fails on its second episode's write."""
+    items = [show('1', 'TV-Y'), episode('11', '1', 'TV-Y'), episode('12', '1', 'TV-Y')]
+    rg, g = mk(items)
+    g.plex = FlakyPlex(items, {'plex://show/1': 'TV-14'}, fail_on={'12'})
+    g.process(['1'])
+    return rg, g
+
+
+def holds(g):
+    return g.store.q('select * from holds')
+
+
+def test_failure_between_edits_keeps_rest_pending(mk):
+    rg, g = partial(mk)
+    assert g.plex.writes == [('1', 'TV-14'), ('11', 'TV-14')]
+    assert [h['state'] for h in holds(g)] == ['applying']
+    assert g.store.pending_hold_rks() == ['12']
+    assert g.tg.sent == []                                         # nothing claimed yet
+    assert g.store.open_holds() == []
+    assert g.store.item('1')['coverage'] is None                   # still owed for screening
+    assert rg.unscreened(g.store.item('12'), 'TV-Y')
+    assert '12' in g.queue                                         # retried by the worker
+    g.process(['1'])                                               # retry: finish, don't redo
+    assert g.plex.writes == [('1', 'TV-14'), ('11', 'TV-14'), ('12', 'TV-14')]
+    (h,) = holds(g)
+    assert h['state'] == 'held' and set(json.loads(h['originals'])) == {'1', '11', '12'}
+    assert len(g.tg.sent) == 1 and 'changed 3 items to TV-14' in g.tg.sent[0][1]
+    assert g.store.pending_hold_rks() == []
+
+
+def test_restart_resumes_pending_writes(mk):
+    rg, g = partial(mk)
+    plex = g.plex
+    g.store.db.close()
+    rg, g2 = mk([])                                                # a new process, same database
+    g2.plex = plex
+    assert '12' in g2.queue
+    due = g2.take_due()
+    assert due == ['12']
+    g2.process(due)
+    assert plex.writes[-1] == ('12', 'TV-14') and len(plex.writes) == 3
+    assert [h['state'] for h in holds(g2)] == ['held']
+    assert len(g2.tg.sent) == 1
+
+
+def test_write_that_landed_before_crash_counts(mk):
+    rg, g = partial(mk)
+    g.plex.set_rating(g.plex.item('12'), 'TV-14')                 # landed; not yet recorded
+    g.plex.writes.clear()
+    g.resume_holds()
+    assert g.plex.writes == []
+    (h,) = holds(g)
+    assert h['state'] == 'held' and '12' in json.loads(h['originals'])
+
+
+def test_duplicate_delivery_writes_and_notifies_once(mk):
+    rg, g = partial(mk)
+    for _ in range(3):
+        g.process(['1', '11', '12'])
+        g.resume_holds()
+        g.apply_hold(1)
+    assert sorted(g.plex.writes) == [('1', 'TV-14'), ('11', 'TV-14'), ('12', 'TV-14')]
+    assert len(holds(g)) == 1 and len(g.tg.sent) == 1
+
+
+def test_item_locked_meanwhile_is_skipped(mk):
+    rg, g = partial(mk)
+    lock(g.plex.items['12'])                                       # a parent decided: TV-Y, locked
+    g.process(['1'])
+    assert ('12', 'TV-14') not in g.plex.writes
+    assert g.plex.items['12']['contentRating'] == 'TV-Y'
+    (h,) = holds(g)
+    assert h['state'] == 'held' and set(json.loads(h['originals'])) == {'1', '11'}
+    text = g.tg.sent[0][1]
+    assert 'changed 2 items' in text and '1 item(s) left alone' in text
+
+
+def test_hold_items_table_added_to_old_db(tmp_path):
+    import store
+    path = str(tmp_path / 'old.db')
+    db = sqlite3.connect(path)
+    db.executescript(store.SCHEMA.split('create table if not exists hold_items')[0])
+    db.execute("insert into holds(title,state,originals) values('x','held','{}')")
+    db.commit()
+    db.close()
+    s = store.Store(path)
+    assert s.hold(1)['state'] == 'held' and s.pending_hold_rks() == []

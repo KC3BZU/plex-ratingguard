@@ -3,6 +3,14 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- Holds survive a Plex error or restart part-way through: each item's hold is recorded before
+  any write and marked as Plex confirms it; unfinished items are retried (re-checked first,
+  skipping ones a person locked meanwhile) and stay owed for screening until then. The
+  Telegram message is sent once, when the hold is complete, and counts confirmed writes (#8).
+  The database gains a `hold_items` table, created automatically on start.
+
 ## 0.2.0 (2026-12-06)
 
 Security and correctness fixes from a review of 0.1. Existing installs: read the changes below
