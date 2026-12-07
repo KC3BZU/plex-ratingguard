@@ -383,6 +383,9 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `SEARCH_DOMAINS` | `commonsensemedia.org,imdb.com` | Sites the deep check may search. Empty = no web search. |
 | `DEEP_SEARCH` | `on` | `off` = the deep check reviews from the model's own knowledge. Required with a provider that can't limit search to `SEARCH_DOMAINS`. |
 | `FALLBACKS` | `default` | Server-side model fallback for the deep check (Claude API only). Empty = off. |
+| `SHADOW_LIGHT_MODEL`, `SHADOW_DEEP_MODEL` | | A candidate model to score next to the trusted one ([Shadow mode](#shadow-mode)). Either turns it on. |
+| `SHADOW_PROVIDER` | the light check's provider | The candidate's provider. Another one than the checks use needs `ALLOW_MIXED_PROVIDERS=1`. |
+| `SHADOW_DAYS` / `SHADOW_DAILY_BUDGET_USD` | `14` / `0.25` | The scoring period, and the candidate's own daily cap. |
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
@@ -483,6 +486,34 @@ whether the deep check could search. It exits with status 1 if anything was miss
 
 Without `--live` it plays recorded answers back through every backend's adapter, offline and
 free, including injected faults that must end as unavailable. The tests run it this way.
+
+### Shadow mode
+
+The evaluation is a fixed test. Shadow mode scores a candidate on your own library: for a
+scoring period, every title the checks screen is also screened by the candidate, and only its
+decision is recorded. It never holds, alerts, or writes to Plex, and a failure on its side never
+touches the real checks.
+
+```yaml
+      - SHADOW_DEEP_MODEL=claude-sonnet-5-5   # try a cheaper deep check than Opus
+```
+
+- Set `SHADOW_DEEP_MODEL`, `SHADOW_LIGHT_MODEL`, or both. A gate without a candidate reuses the
+  trusted answer for the same title, so a cheaper deep check doesn't pay for the quick check
+  twice.
+- `SHADOW_PROVIDER` puts the candidate on another provider, e.g. `ollama` with
+  `SHADOW_LIGHT_MODEL=qwen3:8b`. Titles then go to that provider too, so it needs
+  `ALLOW_MIXED_PROVIDERS=1`. The same startup checks apply as for the trusted models.
+- The candidate has its own daily cap (`SHADOW_DAILY_BUDGET_USD`, default $0.25) and ledger
+  (`/data/shadow/usage.jsonl`), so it never uses the checks' budget. When it's spent, the
+  candidate skips titles until tomorrow and they count as unavailable.
+- `/shadow` shows how it's going: titles compared, how often it agreed, and first the titles
+  the trusted model held that the candidate would have let through, marked when a parent later
+  allowed the hold anyway. Then extra holds, unavailable answers, and what each side spent on
+  the same titles. `docker compose run --rm ratingguard shadow-report` prints the same
+  (`--json` for everything).
+- After `SHADOW_DAYS` (default 14) the candidate stops and admins get the summary once.
+  Changing the candidate starts a new period.
 
 ## How a hold looks in Plex
 
