@@ -21,6 +21,7 @@ Flow:
 - Health for an external monitor: HEALTH_FILE (default /data/health.json).
 """
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -78,6 +79,17 @@ STREAM_GRACE = 300            # event stream down this long = unhealthy
 LABEL = 'ratingguard-held'
 PROPOSAL_TTL = 7 * 86400   # an untapped chat proposal older than this asks for a fresh look
 ALLOWED_LABEL = 'ratingguard-allowed'   # added when a parent allows a title onto kid profiles
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+# The settings a review ran under. A change re-reviews a kid-visible title the next time it is
+# touched (event, or the sweep seeing it updated), not the whole library at once.
+POLICY = digest({'kid_ratings': sorted(KID_RATINGS), 'kid_ages': llm.KID_AGES,
+                 'light': llm.LIGHT_MODEL, 'deep': llm.DEEP_MODEL, 'deep_effort': llm.DEEP_EFFORT,
+                 'gate1_min_confidence': G1_MIN_CONFIDENCE})
 PLEX_TOKEN_HELP = ('Plex token rejected (401): get a new one with '
                    '`docker compose run --rm ratingguard plex-login` and update PLEX_TOKEN')
 
@@ -142,6 +154,18 @@ def safe_target(it, candidates, prior=None, walk=True):
     return None
 
 
+def inputs_changed(old, new):
+    """Whether review inputs changed (fingerprints from Guard.fingerprint). A source with no
+    rating now is ignored: Sonarr, Radarr or Plex's metadata service being unreachable reads as
+    no rating, and must not cost a review each time it flaps."""
+    try:
+        old, new = json.loads(old), json.loads(new)
+    except (TypeError, ValueError):
+        return True
+    return old.get('text') != new.get('text') or any(
+        old.get('ratings', {}).get(k) != v for k, v in new.get('ratings', {}).items())
+
+
 def unscreened(old, rating):
     """True if this item's last review didn't finish at its current rating."""
     return old is None or old['coverage'] is None or old['screened'] != rating
@@ -168,6 +192,7 @@ class Guard:
         self.tg_error = None
         self.kid_ratings = KID_RATINGS
         self.chat = chat.Chat(self)
+        self.fps = {}     # rk -> review-input fingerprint for done() (set by process())
         for rk in self.store.pending_hold_rks():   # a hold a restart interrupted: resume it
             self.enqueue(rk, delay=0)
 
@@ -347,6 +372,7 @@ class Guard:
     def process(self, rks):
         self.resume_holds()
         unwritten = set(self.store.pending_hold_rks())   # a hold still owes these a Plex write
+        self.fps = {}     # rk -> fingerprint of its review inputs, recorded by done()
         shows = {}
 
         def show_of(it):
@@ -379,6 +405,16 @@ class Guard:
             # Owed before the baseline moves: save_item leaves screened/coverage alone, so an
             # exception from here on leaves the item unscreened and the retry still reviews it.
             owed = unscreened(old, rating) or retry
+            fp = self.fps[rk] = self.fingerprint(it, ev, show_of(it) if it['type'] == 'episode' else None)
+            if old is not None and old['inputs'] is not None:
+                # Same rating, but what a review would see (or, for a title kids can see, the
+                # settings it ran under) changed since the last one: review it again.
+                if inputs_changed(old['inputs'], fp) or (old['policy'] != POLICY and kid_visible(rating)):
+                    if not owed:
+                        log.info('review inputs changed for %s: screening again', display_title(it))
+                    owed = True
+            elif old is not None and not owed:
+                self.store.set_fingerprint(rk, fp, POLICY)   # reviewed before fingerprints: baseline
             self.store.save_item(it, rating, False)
             if not kid_visible(rating):
                 self.store.resolve_findings(rk)
@@ -463,7 +499,7 @@ class Guard:
 
     # ---- LLM gates
 
-    def subject(self, members, show):
+    def subject(self, members, show, sample=True):
         it, ev = members[0]
         rating = it.get('contentRating')
         srcs = {'plex': rating, ev['arr_name']: ev['arr'], 'plex_upstream': ev['upstream']}
@@ -479,7 +515,7 @@ class Guard:
                                  for m, _ in members],   # process() caps this at EPISODE_BATCH
                     'plex_rating': rating, 'ratings_by_source': srcs}
         sub = {'kind': it['type'], **meta(it), 'plex_rating': rating, 'ratings_by_source': srcs}
-        if it['type'] == 'show':
+        if it['type'] == 'show' and sample:
             # Evidence for the show's own rating only: the verdict never clears these episodes
             # (they are reviewed on their own, or marked 'sample' during the first pass).
             eps = self.plex.children(it['ratingKey'])
@@ -521,8 +557,19 @@ class Guard:
 
     def done(self, items, coverage='full'):
         for i in items:
+            fp = self.fps.get(i['ratingKey'])
             self.store.drop_pending(i['ratingKey'])
-            self.store.mark_screened(i['ratingKey'], i.get('contentRating') or None, coverage)
+            self.store.mark_screened(i['ratingKey'], i.get('contentRating') or None, coverage,
+                                     fp, POLICY if fp else None)
+
+    def fingerprint(self, it, ev, show):
+        """What a review of this one item would be shown, built like subject() from what
+        process() already fetched (a show's sample episodes are left out: no extra Plex call).
+        The text is hashed; the ratings by source are kept as they are (see inputs_changed)."""
+        sub = self.subject([(it, ev)], show, sample=False)
+        srcs = sub.pop('ratings_by_source')
+        return json.dumps({'text': digest(sub), 'ratings': {k: v for k, v in srcs.items() if v}},
+                          sort_keys=True)
 
     # ---- holds
 

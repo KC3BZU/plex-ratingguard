@@ -21,6 +21,12 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   skipping ones a person locked meanwhile) and stay owed for screening until then. The
   Telegram message is sent once, when the hold is complete, and counts confirmed writes (#8).
   The database gains a `hold_items` table, created automatically on start.
+- A title is screened again when what its review saw changes while its rating stays the same
+  (title, summary, genres, studio, tagline, episode text, or a rating from Sonarr/Radarr or
+  Plex's metadata service). After a change to `KID_RATINGS`, `KID_AGES`, the models or the quick
+  check's threshold, a kid-visible title is re-reviewed the next time it changes in Plex, not
+  all at once. Locked titles are still left alone. The database's `items` table gains `inputs`
+  and `policy` columns, added automatically on start (#11).
 
 ## 0.2.0 (2026-12-06)
 
