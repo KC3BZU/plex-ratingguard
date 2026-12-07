@@ -15,7 +15,7 @@ import os
 import threading
 import time
 
-import anthropic
+import providers
 
 log = logging.getLogger('ratingguard.llm')
 
@@ -182,8 +182,10 @@ class Ledger:
         pin, pout = PRICES.get(model, PRICES['claude-opus-5-5'])
         u = {k: getattr(usage, k, 0) or 0 for k in
              ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
-        stu = getattr(usage, 'server_tool_use', None)
-        searches = (getattr(stu, 'web_search_requests', 0) or 0) if stu else 0
+        searches = getattr(usage, 'searches', None)
+        if searches is None:   # a raw Anthropic usage object
+            stu = getattr(usage, 'server_tool_use', None)
+            searches = (getattr(stu, 'web_search_requests', 0) or 0) if stu else 0
         usd = (u['input_tokens'] * pin + u['cache_creation_input_tokens'] * pin * 1.25
                + u['cache_read_input_tokens'] * pin * 0.1 + u['output_tokens'] * pout) / 1e6 \
             + searches * SEARCH_USD
@@ -249,11 +251,11 @@ Then call submit_verdict exactly once:
 - suitable_rating: the US rating you think fits.
 - reason: two or three plain sentences for the parent.""".format(kid=KID_RATINGS, ages=KID_AGES)
 
-VERDICT_TOOL = {
-    'name': 'submit_verdict',
-    'description': 'Record the final verdict for this title. Call exactly once, at the end.',
-    'strict': True,
-    'input_schema': {
+VERDICT_TOOL = providers.ToolDef(
+    name='submit_verdict',
+    description='Record the final verdict for this title. Call exactly once, at the end.',
+    strict=True,
+    schema={
         'type': 'object',
         'properties': {
             'verdict': {'type': 'string', 'enum': ['allow', 'hold']},
@@ -263,32 +265,74 @@ VERDICT_TOOL = {
         'required': ['verdict', 'suitable_rating', 'reason'],
         'additionalProperties': False,
     },
-}
+)
+
+MAX_REASON = 1000   # characters of a model's reason kept for the parent
+MAX_RATING = 24
+
+
+def _rating(v, gate):
+    if not isinstance(v, str) or not v.strip() or len(v.strip()) > MAX_RATING:
+        raise Unavailable(f'{gate} rating malformed')
+    return v.strip()
+
+
+def _reason(v, gate):
+    if not isinstance(v, str) or not v.strip():
+        raise Unavailable(f'{gate} reason missing')
+    v = ' '.join(v.split())
+    return v if len(v) <= MAX_REASON else v[:MAX_REASON - 1] + '…'
+
+
+def validate_light(out):
+    """Gate 1's answer checked here, whatever the model or provider: a model's JSON is never
+    trusted to match the schema. Malformed -> Unavailable (fail open, retried later)."""
+    if not isinstance(out, dict):
+        raise Unavailable('gate 1 answer is not an object')
+    if not isinstance(out.get('plausible'), bool):
+        raise Unavailable('gate 1 plausible malformed')
+    c = out.get('confidence')
+    if isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1:
+        raise Unavailable('gate 1 confidence malformed')
+    return {'plausible': out['plausible'],
+            'expected_rating': _rating(out.get('expected_rating'), 'gate 1'),
+            'confidence': float(c), 'reason': _reason(out.get('reason'), 'gate 1')}
+
+
+def validate_deep(v):
+    """Gate 2's verdict checked here (see validate_light)."""
+    if not isinstance(v, dict) or v.get('verdict') not in ('allow', 'hold'):
+        raise Unavailable('gate 2 verdict malformed')
+    return {'verdict': v['verdict'],
+            'suitable_rating': _rating(v.get('suitable_rating'), 'gate 2'),
+            'reason': _reason(v.get('reason'), 'gate 2')}
 
 
 class Checker:
-    def __init__(self, api_key, data_dir):
-        self.client = anthropic.Anthropic(api_key=api_key, max_retries=3, timeout=300)
+    def __init__(self, api_key, data_dir, provider=None):
+        self.provider = provider or providers.AnthropicProvider(api_key, fallbacks=FALLBACKS)
         self.ledger = Ledger(data_dir)
         self.extra_budget = 0.0   # raised during the first-run backfill
         self.auth_error = None    # set while the API key is rejected; health reports it
 
     def _api_error(self, gate, e):
-        if isinstance(e, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
-            self.auth_error = AUTH_HELP.format(code=getattr(e, 'status_code', '?'))
+        """A ProviderError as Unavailable; a rejected key is also kept for health."""
+        if e.kind == 'auth':
+            self.auth_error = AUTH_HELP.format(code=e.status_code or '?')
             log.error('%s', self.auth_error)
-        return Unavailable(f'{gate} API error: {type(e).__name__}: {str(e)[:200]}')
+        return Unavailable(f'{gate} API error: {e}')
 
     def probe(self):
         """Free auth check (Models API, no tokens). Run at start and every sweep, so an expired
         key shows up even when nothing new is being checked."""
         try:
-            self.client.models.retrieve(LIGHT_MODEL)
+            self.provider.probe(LIGHT_MODEL)
             self.auth_error = None
-        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
-            self._api_error('probe', e)
-        except anthropic.APIError as e:
-            log.warning('API probe: %s', e)   # outages are not the key's fault
+        except providers.ProviderError as e:
+            if e.kind == 'auth':
+                self._api_error('probe', e)
+            else:
+                log.warning('API probe: %s', e)   # outages are not the key's fault
 
     def _budget(self):
         if self.ledger.remaining() + self.extra_budget <= 0:
@@ -299,24 +343,23 @@ class Checker:
         self._budget()
         name = subject.get('title', '?')
         try:
-            resp = self.client.messages.create(
+            turn = self.provider.turn(
                 model=LIGHT_MODEL, max_tokens=4000, system=LIGHT_SYSTEM,
-                messages=[{'role': 'user', 'content': json.dumps(subject, ensure_ascii=False)}],
-                output_config={'effort': 'low',
-                               'format': {'type': 'json_schema', 'schema': LIGHT_SCHEMA}})
-        except anthropic.APIError as e:
+                messages=[{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}],
+                effort='low', json_schema=LIGHT_SCHEMA)
+        except providers.ProviderError as e:
             raise self._api_error('gate 1', e) from None
         self.auth_error = None
-        usd = self.ledger.add(LIGHT_MODEL, 'light', name, resp.usage)
-        if resp.stop_reason == 'refusal':
+        usd = self.ledger.add(LIGHT_MODEL, 'light', name, turn.usage)
+        if turn.finish == 'refusal':
             raise Unavailable('gate 1 refused')
-        if resp.stop_reason == 'max_tokens':
+        if turn.finish == 'max_tokens':
             raise Unavailable('gate 1 ran out of tokens')
-        text = next((b.text for b in resp.content if b.type == 'text'), '')
         try:
-            out = json.loads(text)
+            out = json.loads(turn.text)
         except ValueError:
             raise Unavailable('gate 1 returned no JSON') from None
+        out = validate_light(out)
         log.info('gate1 %s -> %s ($%.5f)', name, out, usd)
         return out
 
@@ -324,37 +367,28 @@ class Checker:
         """Gate 2. Returns {'verdict','suitable_rating','reason'}."""
         self._budget()
         name = subject.get('title', '?')
-        tools = [VERDICT_TOOL]
-        if SEARCH_DOMAINS:
-            tools.insert(0, {'type': 'web_search_20260209', 'name': 'web_search', 'max_uses': 3,
-                             'allowed_domains': SEARCH_DOMAINS})
-        extra = {}
-        if FALLBACKS and not DEEP_MODEL.startswith('claude-haiku'):
-            extra = {'betas': ['server-side-fallback-2026-07-01'], 'fallbacks': FALLBACKS}
-        messages = [{'role': 'user', 'content': json.dumps(subject, ensure_ascii=False)}]
+        search = providers.Search(SEARCH_DOMAINS, max_uses=3) if SEARCH_DOMAINS else None
+        messages = [{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}]
         for _ in range(6):
             try:
-                resp = self.client.beta.messages.create(
-                    model=DEEP_MODEL, max_tokens=16000, system=DEEP_SYSTEM, tools=tools,
-                    messages=messages, output_config={'effort': DEEP_EFFORT}, **extra)
-            except anthropic.APIError as e:
+                turn = self.provider.turn(
+                    model=DEEP_MODEL, max_tokens=16000, system=DEEP_SYSTEM, tools=[VERDICT_TOOL],
+                    messages=messages, effort=DEEP_EFFORT, search=search, fallback=True)
+            except providers.ProviderError as e:
                 raise self._api_error('gate 2', e) from None
             self.auth_error = None
-            usd = self.ledger.add(DEEP_MODEL, 'deep', name, resp.usage)
-            log.info('gate2 %s stop=%s ($%.4f)', name, resp.stop_reason, usd)
-            if resp.stop_reason == 'refusal':
+            usd = self.ledger.add(DEEP_MODEL, 'deep', name, turn.usage)
+            log.info('gate2 %s stop=%s ($%.4f)', name, turn.finish, usd)
+            if turn.finish == 'refusal':
                 raise Unavailable('gate 2 refused')
-            for b in resp.content:
-                if b.type == 'tool_use' and b.name == 'submit_verdict':
-                    v = dict(b.input)
-                    if v.get('verdict') not in ('allow', 'hold'):
-                        raise Unavailable('gate 2 verdict malformed')
+            for c in turn.tool_calls:
+                if c.name == 'submit_verdict':
+                    v = validate_deep(c.args)
                     log.info('gate2 %s -> %s', name, v)
                     return v
-            messages.append({'role': 'assistant', 'content': resp.content})
-            if resp.stop_reason == 'pause_turn':
+            messages.append(turn.message())
+            if turn.finish == 'pause':
                 continue
-            messages.append({'role': 'user', 'content':
-                             'Please finish by calling submit_verdict now.'})
+            messages.append({'role': 'user', 'text': 'Please finish by calling submit_verdict now.'})
             self._budget()
         raise Unavailable('gate 2 gave no verdict')

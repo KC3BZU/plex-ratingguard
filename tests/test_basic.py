@@ -154,7 +154,7 @@ def test_usage_ledger_keeps_no_chat_text(env, monkeypatch):
     usage = types.SimpleNamespace(input_tokens=1000, output_tokens=200)
     resp = types.SimpleNamespace(usage=usage, stop_reason='end_turn',
                                  content=[types.SimpleNamespace(type='text', text='Two of them.')])
-    g.checker.client = types.SimpleNamespace(messages=types.SimpleNamespace(create=lambda **kw: resp))
+    g.checker.provider.client = types.SimpleNamespace(messages=types.SimpleNamespace(create=lambda **kw: resp))
     g.checker.ledger.add(llm.LIGHT_MODEL, 'light', 'Bluey (2018)', usage)
     g.chat.handle(111, 'Sam', 'is my daughter Emma ready for Coraline?')
     assert (111, 'Two of them.') in g.tg.sent
