@@ -20,6 +20,17 @@ each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
   price stops startup with a message, since its budget couldn't be enforced (#15).
 - `/budget` shows today's spend by model, and `usage.jsonl` records the provider, the model that
   ran and, after a fallback, the model that was requested (#15).
+- New model providers (#13): Claude in Amazon Bedrock (`LLM_PROVIDER=bedrock`), OpenAI
+  (`openai`, Responses API, web search limited to `SEARCH_DOMAINS`), and any OpenAI-compatible
+  server (`openai-compatible` with `LLM_BASE_URL`, or the `ollama` preset). Anthropic stays the
+  default. `LIGHT_PROVIDER`, `DEEP_PROVIDER` and `CHAT_PROVIDER` pick one per role, with
+  `ALLOW_MIXED_PROVIDERS=1`. See [Model providers](README.md#model-providers).
+- New `DEEP_SEARCH=off` lets the deep check review from the model's own knowledge, for
+  providers without domain-limited search. New `LIGHT_EFFORT` (default `low`, as before).
+- Startup now refuses settings that would only fail on the first title: a Claude model left as
+  the default for another provider, a provider that can't search where `SEARCH_DOMAINS` asks,
+  or a local model that doesn't call tools. Models on your own network cost nothing in the
+  budgets.
 - Chat rejects tool arguments that aren't a JSON object, and its "couldn't reach" message no
   longer names Claude.
 

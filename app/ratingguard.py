@@ -35,6 +35,8 @@ import arr
 import chat
 import llm
 import plex
+import pricing
+import providers
 import ratings
 from store import Store, display_title
 from telegram import Telegram, Redact
@@ -90,7 +92,10 @@ def digest(obj):
 # touched (event, or the sweep seeing it updated), not the whole library at once.
 POLICY = digest({'kid_ratings': sorted(KID_RATINGS), 'kid_ages': llm.KID_AGES,
                  'light': llm.LIGHT_MODEL, 'deep': llm.DEEP_MODEL, 'deep_effort': llm.DEEP_EFFORT,
-                 'gate1_min_confidence': G1_MIN_CONFIDENCE})
+                 'gate1_min_confidence': G1_MIN_CONFIDENCE,
+                 **({} if llm.ROLE_PROVIDERS['light'] == llm.ROLE_PROVIDERS['deep'] == 'anthropic'
+                    and llm.DEEP_SEARCH else
+                    {'providers': llm.ROLE_PROVIDERS, 'deep_search': llm.DEEP_SEARCH})})
 PLEX_TOKEN_HELP = ('Plex token rejected (401): get a new one with '
                    '`docker compose run --rm ratingguard plex-login` and update PLEX_TOKEN')
 
@@ -183,6 +188,31 @@ def unscreened(old, rating):
     return old is None or old['coverage'] is None or old['screened'] != rating
 
 
+def startup_roles():
+    """{role: provider} from the settings, after the checks that would otherwise only fail on
+    the first title: unknown or unreachable-by-design settings, Claude defaults left for another
+    provider, models the budgets can't price, and local models that don't call tools."""
+    models = {'light': ('LIGHT_MODEL', llm.LIGHT_MODEL), 'deep': ('DEEP_MODEL', llm.DEEP_MODEL),
+              'chat': ('CHAT_MODEL', chat.CHAT_MODEL)}
+    try:
+        roles = llm.build_providers(lambda n: secret(n, required=False))
+        problems = llm.check_models(roles, models)
+        prices = pricing.Prices(free={p.name for p in roles.values() if providers.free(p)})
+        missing = llm.unpriced([(roles[r].name, m) for r, (_, m) in models.items()], prices)
+    except ValueError as e:   # a bad provider setting or a malformed MODEL_PRICES
+        sys.exit(f'ratingguard: {e}')
+    if problems:
+        sys.exit('ratingguard: ' + '; '.join(problems))
+    if missing:
+        sys.exit(f"ratingguard: no price for {', '.join(missing)}, so the daily budgets can't "
+                 'be enforced. Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per '
+                 'million input/output tokens).')
+    problems = llm.check_tools(roles, {r: m for r, (_, m) in models.items()})
+    if problems:
+        sys.exit('ratingguard: ' + '; '.join(problems))
+    return roles
+
+
 # ---------------------------------------------------------------- the guard
 
 class Guard:
@@ -190,15 +220,8 @@ class Guard:
         self.plex = plex.Plex(PLEX_URL, secret('PLEX_TOKEN'), client_id())
         self.sonarr = arr.Arr(SONARR_URL, secret('SONARR_API_KEY', required=bool(SONARR_URL)), 'series')
         self.radarr = arr.Arr(RADARR_URL, secret('RADARR_API_KEY', required=bool(RADARR_URL)), 'movie')
-        try:
-            missing = llm.unpriced([llm.LIGHT_MODEL, llm.DEEP_MODEL, chat.CHAT_MODEL])
-        except ValueError as e:   # a malformed MODEL_PRICES
-            sys.exit(f'ratingguard: {e}')
-        if missing:
-            sys.exit(f"ratingguard: no price for {', '.join(missing)}, so the daily budgets can't "
-                     'be enforced. Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per '
-                     'million input/output tokens).')
-        self.checker = llm.Checker(secret('ANTHROPIC_API_KEY'), DATA)
+        roles = startup_roles()
+        self.checker = llm.Checker(None, DATA, roles=roles)
         tok = secret('TELEGRAM_BOT_TOKEN', required=False)
         self.tg = Telegram(tok) if tok else None
         self.store = Store(os.path.join(DATA, 'ratingguard.db'))
@@ -1328,8 +1351,10 @@ class Guard:
         if self.tg and not USERS:
             log.warning('TELEGRAM_BOT_TOKEN is set but TELEGRAM_ALLOWED_USERS is empty: '
                         'nobody gets alerts or can use the bot')
-        log.info('ratingguard starting: report_only=%s kid_ratings=%s light=%s deep=%s budget=$%.2f/day users=%s',
-                 REPORT_ONLY, sorted(KID_RATINGS), llm.LIGHT_MODEL, llm.DEEP_MODEL, llm.DAILY_BUDGET,
+        r = self.checker.roles
+        log.info('ratingguard starting: report_only=%s kid_ratings=%s light=%s/%s deep=%s/%s '
+                 'budget=$%.2f/day users=%s', REPORT_ONLY, sorted(KID_RATINGS), r['light'].name,
+                 llm.LIGHT_MODEL, r['deep'].name, llm.DEEP_MODEL, llm.DAILY_BUDGET,
                  ', '.join(USERS.values()) or 'NONE')
         self.stream_ok_at = time.time()   # grace period at start
         for target in (self.listen, self.sweeper) + ((self.telegram_loop,) if self.tg else ()):
@@ -1372,6 +1397,8 @@ def main():
     for h in logging.getLogger().handlers:
         h.addFilter(Redact([secret(n, required=False) for n in
                             ('TELEGRAM_BOT_TOKEN', 'PLEX_TOKEN', 'ANTHROPIC_API_KEY',
+                             'OPENAI_API_KEY', 'LLM_API_KEY', 'AWS_BEARER_TOKEN_BEDROCK',
+                             'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
                              'SONARR_API_KEY', 'RADARR_API_KEY')]))
     Guard().run()
 
