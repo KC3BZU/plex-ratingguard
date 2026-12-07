@@ -168,6 +168,8 @@ class Guard:
         self.tg_error = None
         self.kid_ratings = KID_RATINGS
         self.chat = chat.Chat(self)
+        for rk in self.store.pending_hold_rks():   # a hold a restart interrupted: resume it
+            self.enqueue(rk, delay=0)
 
     # ---- queueing
 
@@ -343,6 +345,8 @@ class Guard:
         return False
 
     def process(self, rks):
+        self.resume_holds()
+        unwritten = set(self.store.pending_hold_rks())   # a hold still owes these a Plex write
         shows = {}
 
         def show_of(it):
@@ -355,6 +359,8 @@ class Guard:
         rule_groups = {}  # key -> (target, [items], [problems])
         for rk in rks:
             open(HEARTBEAT, 'w').close()
+            if rk in unwritten:
+                continue          # stays owed; its hold is retried (see resume_holds)
             it = self.plex.item(rk)
             if not it or it.get('type') not in ('movie', 'show', 'episode'):
                 self.store.drop_pending(rk)
@@ -410,8 +416,8 @@ class Guard:
             llm_groups.setdefault(key, []).append((it, ev))
 
         for target, items, problems in rule_groups.values():
-            self.hold(items, target, '; '.join(problems), 'rules')
-            self.done(items, 'rules')
+            if self.hold(items, target, '; '.join(problems), 'rules'):
+                self.done(items, 'rules')
 
         for key, members in llm_groups.items():
             show = show_of(members[0][0]) if key[0] == 'ep' else None
@@ -495,13 +501,15 @@ class Guard:
             tgt = safe_target(items[0], [exp], walk=False)
             if (not v1.get('plausible') and tgt
                     and float(v1.get('confidence') or 0) >= G1_MIN_CONFIDENCE):
-                self.hold(items, tgt, f"Quick check: {v1.get('reason')} (expects {exp})", 'light')
-                return self.done(items)
+                if self.hold(items, tgt, f"Quick check: {v1.get('reason')} (expects {exp})", 'light'):
+                    self.done(items)
+                return
             if kid_visible(rating):
                 v2 = self.checker.deep(sub)
                 if v2['verdict'] == 'hold':
                     tgt = safe_target(items[0], [v2.get('suitable_rating')])
-                    self.hold(items, tgt, f"Deep review: {v2.get('reason')}", 'deep')
+                    if not self.hold(items, tgt, f"Deep review: {v2.get('reason')}", 'deep'):
+                        return    # Plex writes pending: still owed, resumed later
                 else:
                     audit(action='allow', gate='deep', title=name, rating=rating,
                           reason=v2.get('reason'), items=[i['ratingKey'] for i in items])
@@ -519,15 +527,19 @@ class Guard:
     # ---- holds
 
     def hold(self, items, target, reason, gate):
+        """Hide `items` at `target`. True once settled (held, noted, reported, or nothing to
+        do); False while Plex writes are still pending: the items stay owed for screening and
+        the worker resumes the hold (see apply_hold), so callers mark them done only on True."""
         if not kid_visible(items[0].get('contentRating')):
             # Too loose, but no kid profile can see it either way (e.g. TV-14 that should be
             # TV-MA): note it, change nothing, send nothing. Widen KID_RATINGS to act on these.
             audit(action='noted', gate=gate, title=display_title(items[0]),
                   rating=items[0].get('contentRating'), target=target, reason=reason,
                   items=[i['ratingKey'] for i in items])
-            return
+            return True
         if target is None:
-            return self.finding(items, reason, gate)
+            self.finding(items, reason, gate)
+            return True
         if not REPORT_ONLY:
             # Skip anything a hold earlier in this batch (e.g. its show's) already locked.
             fresh = [self.plex.item(i['ratingKey']) for i in items]
@@ -535,7 +547,7 @@ class Guard:
         # Each item on its own (current) rating: the target must still hide it and tighten it.
         items = [i for i in items if safe_target(i, [target], walk=False)]
         if not items:
-            return
+            return True
         first = items[0]
         title = self.hold_title(items)
         extra = []
@@ -544,28 +556,93 @@ class Guard:
             extra = [e for e in self.plex.children(first['ratingKey'])
                      if not is_locked(e) and safe_target(e, [target], walk=False)]
         originals = {i['ratingKey']: i.get('contentRating') for i in items + extra}
-        state = 'would-hold' if REPORT_ONLY else 'held'
-        if REPORT_ONLY and self.already_reported(originals, target):
-            log.info('would-hold %s already reported', title)
-            return
-        hid = self.store.add_hold(title, gate, reason, target, originals, state)
-        if not REPORT_ONLY:
-            for i in items + extra:
-                full = self.plex.item(i['ratingKey']) or i
-                if is_locked(full) or not safe_target(full, [target], walk=False):
-                    continue          # changed since it was read
-                self.plex.set_rating(full, target, add_label=LABEL)
-                self.store.save_item(full, target, True)
-        audit(action=state, hold=hid, gate=gate, title=title, rating=first.get('contentRating'),
-              target=target, reason=reason, items=list(originals))
-        was = first.get('contentRating')
         if REPORT_ONLY:
+            if self.already_reported(originals, target):
+                log.info('would-hold %s already reported', title)
+                return True
+            hid = self.store.add_hold(title, gate, reason, target, originals, 'would-hold')
+            audit(action='would-hold', hold=hid, gate=gate, title=title,
+                  rating=first.get('contentRating'), target=target, reason=reason,
+                  items=list(originals))
             self.notify(*self.would_hold_message(self.store.hold(hid)), hid=hid)
-        else:
-            text = (f'🛑 Held from the kids profile: {title}\n'
-                    f'Plex had it as {was}; I changed it to {target} and locked it.\nWhy: {reason}')
-            self.notify(text, [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{hid}'},
-                                {'text': '✋ Keep held', 'callback_data': f'keep:{hid}'}]], hid=hid)
+            return True
+        # Intent first (every item, its rating now, the target), then the writes.
+        hid = self.store.start_hold(title, gate, reason, target, originals)
+        return self.apply_hold(hid)
+
+    def resume_holds(self):
+        """Finish holds a Plex error or a restart interrupted, before anything else is screened."""
+        for h in self.store.applying_holds():
+            self.apply_hold(h['id'])
+
+    def apply_hold(self, hid):
+        """Write the hold's outstanding items, each re-read and re-checked first. Safe to repeat:
+        an item already written is never written again. True when the hold is finished."""
+        h = self.store.hold(hid)
+        if not h or h['state'] != 'applying':
+            return True
+        target = h['target']
+        try:
+            for row in self.store.hold_items(hid):
+                if row['applied'] or row['skipped']:
+                    continue
+                open(HEARTBEAT, 'w').close()
+                rk = row['rk']
+                full = self.plex.item(rk)
+                if not full:
+                    self.store.set_hold_item(hid, rk, skipped='gone')
+                elif is_locked(full) and same_rating(full.get('contentRating'), target):
+                    # Plex already has it held (a write that landed just before a crash).
+                    self.store.save_item(full, target, True)
+                    self.store.set_hold_item(hid, rk, applied=1)
+                elif is_locked(full):
+                    self.store.set_hold_item(hid, rk, skipped='locked')   # a person decided
+                elif not safe_target(full, [target], walk=False):
+                    self.store.set_hold_item(hid, rk, skipped='changed')  # target no longer hides it
+                else:
+                    self.plex.set_rating(full, target, add_label=LABEL)
+                    self.store.save_item(full, target, True)
+                    self.store.set_hold_item(hid, rk, applied=1,
+                                             original=full.get('contentRating') or None)
+        except Exception as e:
+            left = self.store.pending_hold_rks(hid)
+            log.warning('hold %s (%s): %d Plex write(s) left after %s: %s; retrying',
+                        hid, h['title'], len(left), type(e).__name__, e)
+            for rk in left:
+                self.enqueue(rk, delay=300)
+            return False
+        self.finish_hold(h)
+        return True
+
+    def finish_hold(self, h):
+        """All writes are reconciled: report what Plex confirmed, once."""
+        rows = self.store.hold_items(h['id'])
+        done = [r for r in rows if r['applied']]
+        originals = {r['rk']: r['original'] for r in done}
+        cov = 'rules' if h['gate'] == 'rules' else 'full'
+        for r in done:
+            self.store.mark_screened(r['rk'], h['target'], cov)
+        for r in rows:
+            if not r['applied']:
+                self.enqueue(r['rk'])   # locked or changed meanwhile: looked at again on its own
+        first = self.plex.item(done[0]['rk']) if done else None
+        title = self.hold_title([first] * len(done)) if first else h['title']
+        if not self.store.finish_hold(h['id'], 'held' if done else 'skipped', title, originals):
+            return            # finished by an earlier call: already reported
+        skipped = len(rows) - len(done)
+        audit(action='held' if done else 'hold-skipped', hold=h['id'], gate=h['gate'], title=title,
+              target=h['target'], reason=h['reason'], items=list(originals), skipped=skipped)
+        if not done:
+            return
+        was = done[0]['original']
+        what = 'it' if len(done) == 1 else f'{len(done)} items'
+        text = (f'🛑 Held from the kids profile: {title}\n'
+                f'Plex had it as {was}; I changed {what} to {h["target"]} and locked '
+                f'{"it" if len(done) == 1 else "them"}.\nWhy: {h["reason"]}'
+                + (f'\n{skipped} item(s) left alone: locked or changed in Plex meanwhile.'
+                   if skipped else ''))
+        self.notify(text, [[{'text': f'↩️ Allow original ({was})', 'callback_data': f'allow:{h["id"]}'},
+                            {'text': '✋ Keep held', 'callback_data': f'keep:{h["id"]}'}]], hid=h['id'])
 
     def hold_title(self, items):
         first = items[0]

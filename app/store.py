@@ -12,6 +12,9 @@ create table if not exists items (
 create table if not exists holds (
   id integer primary key autoincrement, title text, gate text, reason text, target text,
   originals text, state text, ts real, chat_id integer, message_id integer, decided_by text);
+create table if not exists hold_items (
+  hold_id integer, rk text, original text, target text, applied integer default 0, skipped text,
+  primary key (hold_id, rk));
 create table if not exists pending (
   rk text primary key, due real, tries integer, last_error text, since real);
 create table if not exists meta (k text primary key, v text);
@@ -101,6 +104,53 @@ class Store:
 
     def hold(self, hid):
         return self.one('select * from holds where id=?', hid)
+
+    # A hold that writes to Plex is recorded with every item's intent first (state 'applying',
+    # one hold_items row each), in one transaction that also marks the items as owing a review.
+    # Each item is marked applied after its Plex write; the hold becomes 'held' only when no
+    # item is left, so a failure or restart in between leaves the rest as work to resume.
+    def start_hold(self, title, gate, reason, target, originals):
+        with self.lock:
+            self.db.execute('begin immediate')
+            try:
+                cur = self.db.execute(
+                    'insert into holds(title,gate,reason,target,originals,state,ts) values(?,?,?,?,?,?,?)',
+                    (title, gate, reason, target, json.dumps(originals), 'applying', time.time()))
+                hid = cur.lastrowid
+                for rk, orig in originals.items():
+                    self.db.execute('insert into hold_items(hold_id,rk,original,target) values(?,?,?,?)',
+                                    (hid, rk, orig, target))
+                    self.db.execute('update items set coverage=null where rk=?', (rk,))
+                self.db.execute('commit')
+            except BaseException:
+                self.db.execute('rollback')
+                raise
+            return hid
+
+    def hold_items(self, hid):
+        return self.q('select * from hold_items where hold_id=? order by rowid', hid)
+
+    def set_hold_item(self, hid, rk, **cols):
+        sets = ', '.join(f'{k}=?' for k in cols)
+        self.q(f'update hold_items set {sets} where hold_id=? and rk=?', *cols.values(), hid, rk)
+
+    def applying_holds(self):
+        return self.q("select * from holds where state='applying' order by ts")
+
+    def pending_hold_rks(self, hid=None):
+        """Items with a Plex write still owed by an unfinished hold (one hold, or any)."""
+        sql = ("select i.rk from hold_items i join holds h on h.id=i.hold_id "
+               "where h.state='applying' and i.applied=0 and i.skipped is null")
+        rows = self.q(sql + ' and h.id=?', hid) if hid is not None else self.q(sql)
+        return [r['rk'] for r in rows]
+
+    def finish_hold(self, hid, state, title, originals):
+        """'applying' -> state, once: False if another call already finished it."""
+        with self.lock:
+            cur = self.db.execute("update holds set state=?, title=?, originals=? "
+                                  "where id=? and state='applying'",
+                                  (state, title, json.dumps(originals), hid))
+            return cur.rowcount == 1
 
     def set_hold(self, hid, **cols):
         sets = ', '.join(f'{k}=?' for k in cols)
