@@ -19,6 +19,10 @@ create table if not exists hold_items (
 create table if not exists pending (
   rk text primary key, due real, tries integer, last_error text, since real);
 create table if not exists meta (k text primary key, v text);
+create table if not exists shadow (
+  id integer primary key autoincrement, ts real, candidate text, rk text, title text,
+  t_verdict text, t_gate text, t_target text, t_reason text, t_usd real,
+  s_verdict text, s_gate text, s_target text, s_reason text, s_usd real);
 create table if not exists proposals (
   id integer primary key autoincrement, rk text, title text, old_rating text, new_rating text,
   note text, state text, ts real, chat_id integer, message_id integer, decided_by text,
@@ -101,6 +105,21 @@ class Store:
 
     def count_items(self):
         return self.one('select count(*) n from items')['n']
+
+    # ---- shadow mode: what a candidate model would have decided, next to the trusted one
+    def add_shadow(self, **cols):
+        cols.setdefault('ts', time.time())
+        names = ', '.join(cols)
+        self.q(f'insert into shadow({names}) values({", ".join("?" * len(cols))})', *cols.values())
+
+    def shadow_rows(self, candidate, since=0.0):
+        return self.q('select * from shadow where candidate=? and ts>=? order by ts', candidate, since)
+
+    def allowed_after(self, rk, ts):
+        """Whether a parent allowed a hold on this item made at or after ts (Allow as is or
+        Allow original): the trusted model's hold was overruled."""
+        return self.one("select 1 from hold_items i join holds h on h.id=i.hold_id "
+                        "where i.rk=? and h.ts>=? and h.state='allowed'", rk, ts - 5) is not None
 
     # ---- holds
     def add_hold(self, title, gate, reason, target, originals, state):

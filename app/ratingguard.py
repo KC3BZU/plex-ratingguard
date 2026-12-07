@@ -39,6 +39,7 @@ import plex
 import pricing
 import providers
 import ratings
+import shadow
 from store import Store, display_title
 from telegram import Telegram, Redact
 
@@ -172,6 +173,11 @@ def safe_target(it, candidates, prior=None, walk=True):
     return None
 
 
+def spent_so_far(checker):
+    led = getattr(checker, 'ledger', None)
+    return led.spent if led else 0.0
+
+
 Decision = collections.namedtuple('Decision', 'verdict target reason gate')
 
 
@@ -237,6 +243,29 @@ def startup_roles():
     return roles
 
 
+def startup_shadow(roles):
+    """The shadow Checker (#33), or None: refused like the trusted settings when it can't run
+    or its budget can't be enforced."""
+    try:
+        sc = shadow.build(roles, lambda n: secret(n, required=False), os.path.join(DATA, 'shadow'))
+        if sc is None:
+            return None
+        missing = llm.unpriced(shadow.pairs(sc), sc.ledger.prices)
+    except ValueError as e:
+        sys.exit(f'ratingguard: shadow mode: {e}')
+    if missing:
+        sys.exit(f"ratingguard: shadow mode: no price for {', '.join(missing)}, so "
+                 'SHADOW_DAILY_BUDGET_USD can\'t be enforced. Set MODEL_PRICES.')
+    if shadow.DEEP:
+        problems = llm.check_tools({'deep': sc.roles['deep'], 'chat': sc.roles['deep']},
+                                   {'deep': shadow.DEEP, 'chat': shadow.DEEP})
+        if problems:
+            sys.exit('ratingguard: shadow mode: ' + problems[0])
+    log.info('shadow mode on: %s (budget $%.2f/day, %g days)', shadow.candidate(),
+             shadow.BUDGET, shadow.DAYS)
+    return sc
+
+
 # ---------------------------------------------------------------- the guard
 
 class Guard:
@@ -246,6 +275,7 @@ class Guard:
         self.radarr = arr.Arr(RADARR_URL, secret('RADARR_API_KEY', required=bool(RADARR_URL)), 'movie')
         roles = startup_roles()
         self.checker = llm.Checker(None, DATA, roles=roles)
+        self.shadow = startup_shadow(roles)
         tok = secret('TELEGRAM_BOT_TOKEN', required=False)
         self.tg = Telegram(tok) if tok else None
         self.store = Store(os.path.join(DATA, 'ratingguard.db'))
@@ -350,6 +380,7 @@ class Guard:
         next_sweep = 0.0
         while not self.stop.is_set():
             self.probe_credentials()
+            self.shadow_over()
             if time.time() >= next_sweep:
                 try:
                     self.sweep()
@@ -602,21 +633,33 @@ class Guard:
         rating = items[0].get('contentRating')
         sub = self.subject(members, show)
         name = sub['title']
+        sc = getattr(self, 'shadow', None)
+        rec = shadow.Recording(self.checker) if sc else self.checker
+        spent = spent_so_far(self.checker)
         try:
-            d = screen(self.checker, items[0], sub)
-            if d.verdict == 'hold':
-                if not self.hold(items, d.target, d.reason, d.gate):
-                    return    # Plex writes pending: still owed, resumed later
-            elif d.gate == 'deep':
-                audit(action='allow', gate='deep', title=name, rating=rating,
-                      reason=d.reason, items=[i['ratingKey'] for i in items])
-            self.done(items)
+            d = screen(rec, items[0], sub)
         except llm.Unavailable as e:
             log.warning('LLM unavailable for %s: %s (fail open, retry in %d min)', name, e, RETRY_MINUTES)
             for i in items:
                 self.store.add_pending(i['ratingKey'], str(e)[:300], RETRY_MINUTES * 60)
             if isinstance(e, llm.BudgetSpent):
                 self.budget_hit = True
+            return
+        cost = max(0.0, spent_so_far(self.checker) - spent)
+        if d.verdict == 'hold':
+            settled = self.hold(items, d.target, d.reason, d.gate)
+        else:
+            if d.gate == 'deep':
+                audit(action='allow', gate='deep', title=name, rating=rating,
+                      reason=d.reason, items=[i['ratingKey'] for i in items])
+            settled = True
+        if settled:
+            self.done(items)
+        # else: Plex writes pending, still owed, resumed later
+        if sc:
+            # After the real decision has acted: the candidate never delays or changes it.
+            shadow.run(self.store, sc, screen, items[0], sub, d, cost, rec.answers, name)
+            self.shadow_over()
 
     def done(self, items, coverage='full'):
         for i in items:
@@ -1153,6 +1196,25 @@ class Guard:
                          f"{msg.get('text', '')}\n\n{'✅' if ok else '⚠️'} {reply}",
                          self.budget_buttons(which, today) if ok else None)
 
+    def shadow_over(self):
+        """Once the scoring period ends, tell admins how the candidate did (once)."""
+        if not getattr(self, 'shadow', None):
+            return
+        start, end = shadow.period(self.store)
+        key = 'shadow_reported:' + shadow.candidate()
+        if start is None or time.time() < end or self.store.meta(key):
+            return
+        self.store.set_meta(key, time.time())
+        self.notify_admins(shadow.text(shadow.summary(self.store)) + '\n\nThe candidate has '
+                           'stopped. Remove SHADOW_LIGHT_MODEL / SHADOW_DEEP_MODEL, or set a new '
+                           'candidate to score another.')
+
+    def shadow_command(self):
+        if not self.shadow:
+            return ('Shadow mode is off. Set SHADOW_LIGHT_MODEL and/or SHADOW_DEEP_MODEL to score '
+                    'a candidate model next to the trusted one (see the README).')
+        return shadow.text(shadow.summary(self.store))
+
     def notify_admins(self, text, buttons=None, skip=None):
         if not self.tg:
             log.info('NOTIFY admins %s', text.replace('\n', ' | '))
@@ -1234,6 +1296,7 @@ class Guard:
                 {'command': 'status', 'description': 'Health, holds, spend'},
                 {'command': 'review', 'description': 'Findings waiting for allow or hold'},
                 {'command': 'budget', 'description': "Today's spend; admins: /budget +N to top up"},
+                {'command': 'shadow', 'description': 'How a candidate model compares (shadow mode)'},
                 {'command': 'new', 'description': 'Start a fresh chat conversation'}])
         except Exception as e:
             log.warning('setMyCommands: %s', e)
@@ -1269,6 +1332,8 @@ class Guard:
                             self.review(m['chat']['id'])
                         elif (text.split() or [''])[0].split('@')[0] == '/budget':
                             self.tg.send(m['chat']['id'], *self.budget_command(uid, text.split()[1:]))
+                        elif (text.split() or [''])[0].split('@')[0] == '/shadow':
+                            self.tg.send(m['chat']['id'], self.shadow_command())
                         elif text.startswith('/status') or text == '/start' or not text:
                             self.tg.send(m['chat']['id'], self.status_text())
                         else:
@@ -1404,12 +1469,21 @@ def main():
         # Settings > Authorized Devices) and prints its token.
         print(plex.pin_login(client_id()))
         return
+    if sys.argv[1:2] == ['shadow-report']:
+        # The shadow comparison from the database; read-only, no model calls.
+        if not shadow.ENABLED:
+            sys.exit('shadow mode is off (SHADOW_LIGHT_MODEL / SHADOW_DEEP_MODEL not set)')
+        st = Store(os.path.join(DATA, 'ratingguard.db'))
+        s = shadow.summary(st)
+        print(json.dumps(s, indent=1) if '--json' in sys.argv[2:] else shadow.text(s))
+        return
     if sys.argv[1:2] == ['evaluate']:
         # Runs the evaluation catalog through the model checks; never touches Plex.
         import evaluate
         sys.exit(evaluate.main(sys.argv[2:], sys.modules[__name__]))
     if sys.argv[1:]:
-        sys.exit('usage: ratingguard.py [plex-login | evaluate [--live] [--json] ...]')
+        sys.exit('usage: ratingguard.py [plex-login | evaluate [--live] [--json] ... | '
+                 'shadow-report [--json]]')
     for h in logging.getLogger().handlers:
         h.addFilter(Redact([secret(n, required=False) for n in
                             ('TELEGRAM_BOT_TOKEN', 'PLEX_TOKEN', 'ANTHROPIC_API_KEY',

@@ -84,8 +84,10 @@ class Ledger:
     for its day only: a restart the same day rebuilds it from the file, a new day drops it."""
     KEEP_DAYS = int(os.environ.get('USAGE_KEEP_DAYS', '90'))
 
-    def __init__(self, data_dir, prices=None):
+    def __init__(self, data_dir, prices=None, budget=None):
+        """budget: the daily cap for the checks; None = DAILY_BUDGET (a shadow ledger has its own)."""
         self.lock = threading.Lock()
+        self.budget = budget
         self.prices = prices or pricing.Prices()
         self.path = os.path.join(data_dir, 'usage.jsonl')
         self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
@@ -155,7 +157,8 @@ class Ledger:
         """For the automatic checks (chat spend not counted), today's top-up included."""
         with self.lock:
             self._rollover()
-            return DAILY_BUDGET + self.topups['checks'] - (self.spent - self.chat_spent)
+            cap = DAILY_BUDGET if self.budget is None else self.budget
+            return cap + self.topups['checks'] - (self.spent - self.chat_spent)
 
     def chat_remaining(self):
         with self.lock:
@@ -406,16 +409,18 @@ def check_models(roles, models):
 
 
 class Checker:
-    def __init__(self, api_key, data_dir, provider=None, roles=None):
+    def __init__(self, api_key, data_dir, provider=None, roles=None, models=None, budget=None):
         """roles: {role: provider}. provider: one provider for every role (tests). Neither:
-        Anthropic for every role, as before."""
+        Anthropic for every role, as before. models: {'light'|'deep': model} in place of
+        LIGHT_MODEL / DEEP_MODEL (a shadow candidate). budget: the ledger's daily cap."""
         if roles is None:
             p = provider or providers.AnthropicProvider(api_key, fallbacks=FALLBACKS)
             roles = {'light': p, 'deep': p, 'chat': p}
         self.roles = roles
         self.provider = roles['light']
         free = {p.name for p in roles.values() if providers.free(p)}
-        self.ledger = Ledger(data_dir, pricing.Prices(free=free))
+        self.models = models or {}
+        self.ledger = Ledger(data_dir, pricing.Prices(free=free), budget=budget)
         self.extra_budget = 0.0   # raised during the first-run backfill
         self.auth_error = None    # set while a credential is rejected; health reports it
 
@@ -445,9 +450,13 @@ class Checker:
             else:
                 log.warning('API probe: %s', e)   # outages are not the key's fault
 
+    def model(self, role):
+        return self.models.get(role) or {'light': LIGHT_MODEL, 'deep': DEEP_MODEL}[role]
+
     def _budget(self):
         if self.ledger.remaining() + self.extra_budget <= 0:
-            raise BudgetSpent(BUDGET_SPENT.format(DAILY_BUDGET))
+            cap = DAILY_BUDGET if self.ledger.budget is None else self.ledger.budget
+            raise BudgetSpent(BUDGET_SPENT.format(cap))
 
     def light(self, subject):
         """Gate 1. subject: dict (JSON-able). Returns the parsed verdict dict."""
@@ -455,13 +464,13 @@ class Checker:
         name = subject.get('title', '?')
         try:
             turn = self.roles['light'].turn(
-                model=LIGHT_MODEL, max_tokens=4000, system=LIGHT_SYSTEM,
+                model=self.model('light'), max_tokens=4000, system=LIGHT_SYSTEM,
                 messages=[{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}],
                 effort=LIGHT_EFFORT or None, json_schema=LIGHT_SCHEMA)
         except providers.ProviderError as e:
             raise self._api_error('gate 1', e, self.roles['light']) from None
         self.auth_error = None
-        usd = self.ledger.add(LIGHT_MODEL, 'light', name, turn)
+        usd = self.ledger.add(self.model('light'), 'light', name, turn)
         if turn.finish == 'refusal':
             raise Unavailable('gate 1 refused')
         if turn.finish == 'max_tokens':
@@ -485,12 +494,12 @@ class Checker:
         for _ in range(6):
             try:
                 turn = p.turn(
-                    model=DEEP_MODEL, max_tokens=16000, system=DEEP_SYSTEM, tools=[VERDICT_TOOL],
+                    model=self.model('deep'), max_tokens=16000, system=DEEP_SYSTEM, tools=[VERDICT_TOOL],
                     messages=messages, effort=DEEP_EFFORT or None, search=search, fallback=True)
             except providers.ProviderError as e:
                 raise self._api_error('gate 2', e, p) from None
             self.auth_error = None
-            usd = self.ledger.add(DEEP_MODEL, 'deep', name, turn)
+            usd = self.ledger.add(self.model('deep'), 'deep', name, turn)
             log.info('gate2 %s stop=%s ($%.4f)', name, turn.finish, usd)
             if turn.finish == 'refusal':
                 raise Unavailable('gate 2 refused')
