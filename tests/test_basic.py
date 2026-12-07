@@ -45,7 +45,7 @@ def env(tmp_path, monkeypatch):
 
 
 def load(name):
-    for m in ('llm', 'chat', 'ratingguard'):
+    for m in ('llm', 'chat', 'shadow', 'ratingguard'):
         sys.modules.pop(m, None)
     return importlib.import_module(name)
 

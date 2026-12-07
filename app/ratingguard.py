@@ -646,6 +646,7 @@ class Guard:
                 self.budget_hit = True
             return
         cost = max(0.0, spent_so_far(self.checker) - spent)
+        as_seen = dict(items[0])   # the shadow judges the title as the trusted model saw it
         if d.verdict == 'hold':
             settled = self.hold(items, d.target, d.reason, d.gate)
         else:
@@ -658,7 +659,7 @@ class Guard:
         # else: Plex writes pending, still owed, resumed later
         if sc:
             # After the real decision has acted: the candidate never delays or changes it.
-            shadow.run(self.store, sc, screen, items[0], sub, d, cost, rec.answers, name)
+            shadow.run(self.store, sc, screen, as_seen, sub, d, cost, rec.answers, name)
             self.shadow_over()
 
     def done(self, items, coverage='full'):

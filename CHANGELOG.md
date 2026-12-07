@@ -3,6 +3,14 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- New shadow mode (#33): set `SHADOW_DEEP_MODEL` and/or `SHADOW_LIGHT_MODEL` (and optionally
+  `SHADOW_PROVIDER`) to have a candidate model screen the same titles as the trusted one for
+  `SHADOW_DAYS` (default 14), on its own budget (`SHADOW_DAILY_BUDGET_USD`, default $0.25). It
+  never acts. `/shadow` and `ratingguard.py shadow-report` compare the two, missed holds first;
+  admins get a summary when the period ends. See [Shadow mode](README.md#shadow-mode).
+
 ## 0.5.0 (2026-12-06)
 
 - Model calls now go through a small provider layer (`app/providers.py`) with Anthropic as the
