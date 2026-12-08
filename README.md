@@ -389,7 +389,7 @@ Every setting is an environment variable. Credentials can also come from a file 
 | `DAILY_BUDGET_USD` | `0.50` | Estimated daily cap for the checks. |
 | `BACKFILL_BUDGET_USD` | `4.00` | Extra one-time allowance for the first full pass; kept until the pass has a verdict for everything, never granted twice. |
 | `CHAT_DAILY_BUDGET_USD` | `1.00` | Separate cap for chat. |
-| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. A configured model with no price stops startup. |
+| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. `my-model=ceiling` counts a model at the highest known rate; `my-model=free` counts its tokens as free. A configured model with no price stops startup. See [How spend is counted](#how-spend-is-counted). |
 | `BUDGET_TOPUP_MAX_USD` | `5.00` | Most admins can add to one budget (checks or chat) in one day with `/budget +N`. |
 | `BUDGET_WARN_PERCENT` | `80` | Heads-up to admins, once a day per budget, at this share of the cap. `0` = off. |
 | `CHAT_IDLE_MINUTES` | `30` | Chat forgets the conversation after this long. |
@@ -409,11 +409,32 @@ follow redirects, so they can't be sent on to another host or downgraded to `htt
 each URL at the final address, with the right scheme and port: a redirect shows up as an error
 naming both addresses.
 
+### How spend is counted
+
 Spend figures are estimates from token counts, priced per model from a built-in table of
-Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. When the deep check's server-side
-fallback hands a title to another model, each attempt is counted at the rate of the model that
-ran it. A fallback model with no known price is counted at the highest known rate and logged.
-The Anthropic Console has the real bill; set a spend limit there too.
+Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. The provider's console has the real bill;
+set a spend limit there too.
+
+- Every billed attempt is a line in `/data/usage.jsonl`: time, gate (`light`, `deep` or
+  `chat`), provider, the model that ran, token counts (cache reads and writes too), searches
+  and USD. Chat lines carry an opaque request id, never the message. Totals for the day are
+  rebuilt from this file after a restart.
+- When the deep check's server-side fallback hands a title to another model, each attempt is
+  counted at the rate of the model that ran it, and a retry is counted like any other call.
+- Web search costs $0.01 per search on Anthropic and OpenAI, on top of tokens.
+- A configured model with no price stops startup, since its budget couldn't be enforced. Give
+  it a rate, or mark it in `MODEL_PRICES`:
+  - `model=ceiling` counts it at the highest known rate. Use this when you'd rather
+    over-count than look up a price. Its lines say `"priced": "ceiling"`.
+  - `model=free` counts its tokens as free, for a server of your own that ratingguard can't
+    tell is on your network (say, behind a public name).
+- Models on your own network (`ollama`, or `openai-compatible` at a local address) are free:
+  they never use up a budget, so a local model screens without limit. Their use still shows
+  in `/budget` and `usage.jsonl`.
+- A model nobody configured, such as a new fallback target, is counted at the highest known
+  rate and logged once.
+- `/budget` lists today's use by model: calls, tokens and USD, with free models and models
+  counted at the highest known rate marked.
 
 ### Model providers
 
@@ -424,7 +445,7 @@ answer is checked locally before it can clear or hold a title, whichever model w
 |---|---|---|
 | `anthropic` | yes, limited to `SEARCH_DOMAINS` | built-in prices |
 | `bedrock` (Claude in Amazon Bedrock) | no: set `DEEP_SEARCH=off` | built-in Claude prices for the global endpoint; regional endpoints cost 10% more, so set `MODEL_PRICES` |
-| `openai` (Responses API) | yes, limited to `SEARCH_DOMAINS` | set `MODEL_PRICES` |
+| `openai` (Responses API) | yes, limited to `SEARCH_DOMAINS` | set `MODEL_PRICES`; searches are counted at $0.01 each |
 | `openai-compatible` (vLLM, LM Studio, llama.cpp, OpenRouter, ...) | no: set `DEEP_SEARCH=off` | free on your own network, else set `MODEL_PRICES` |
 | `ollama` | no: set `DEEP_SEARCH=off` | free |
 

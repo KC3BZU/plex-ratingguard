@@ -92,12 +92,11 @@ class Ledger:
         self.path = os.path.join(data_dir, 'usage.jsonl')
         self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
         self.topups = {'checks': 0.0, 'chat': 0.0}
-        self.by_model = {}
+        self.by_model, self.models = {}, {}
         for r in self._prune():
             if r.get('day') == self.today:
                 self.spent += r.get('usd', 0)
-                if r.get('usd'):
-                    self.by_model[r.get('model', '?')] = self.by_model.get(r.get('model', '?'), 0) + r['usd']
+                self._tally(r)
                 if r.get('gate') == 'chat':
                     self.chat_spent += r.get('usd', 0)
                 elif r.get('gate') == 'topup' and r.get('budget') in self.topups:
@@ -150,7 +149,7 @@ class Ledger:
         if self._day() != self.today:
             self.today, self.spent, self.chat_spent = self._day(), 0.0, 0.0
             self.topups = {'checks': 0.0, 'chat': 0.0}
-            self.by_model = {}
+            self.by_model, self.models = {}, {}
             self._prune()
 
     def remaining(self):
@@ -173,7 +172,24 @@ class Ledger:
                     'checks_budget': DAILY_BUDGET, 'checks_topup': self.topups['checks'],
                     'chat_spent': self.chat_spent, 'chat_budget': CHAT_BUDGET,
                     'chat_topup': self.topups['chat'], 'topup_max': TOPUP_MAX,
-                    'by_model': dict(self.by_model)}
+                    'by_model': dict(self.by_model),
+                    'models': {m: dict(v) for m, v in self.models.items()}}
+
+    def _tally(self, rec):
+        """Count one attempt record in today's per-model figures (lock held or __init__).
+        by_model: USD per model that cost something. models: every model that ran, free ones
+        included: attempts, tokens, USD and how it was priced ('rate', 'ceiling' or 'free')."""
+        if 'usd' not in rec:    # a top-up
+            return
+        m = rec.get('model', '?')
+        if rec['usd']:
+            self.by_model[m] = self.by_model.get(m, 0) + rec['usd']
+        t = self.models.setdefault(m, {'provider': rec.get('provider', 'anthropic'),
+                                       'attempts': 0, 'tokens': 0, 'usd': 0.0, 'priced': 'rate'})
+        t['attempts'] += 1
+        t['tokens'] += sum(rec.get(k) or 0 for k in TOKEN_FIELDS)
+        t['usd'] += rec['usd']
+        t['priced'] = rec.get('priced', 'rate')
 
     def topup(self, budget, usd):
         """Raise today's 'checks' or 'chat' budget by usd. Refused (ValueError, a message for
@@ -230,8 +246,7 @@ class Ledger:
                     self.spent += usd
                     if gate == 'chat':
                         self.chat_spent += usd
-                    if usd:
-                        self.by_model[rec['model']] = self.by_model.get(rec['model'], 0) + usd
+                    self._tally({**rec, 'usd': usd})
                     f.write(json.dumps({'ts': time.time(), 'day': self.today, **rec}) + '\n')
         return total
 

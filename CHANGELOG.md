@@ -3,6 +3,20 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## 0.7.0 (2026-12-08)
+
+Finishes usage and cost metering across providers (#15).
+
+- `MODEL_PRICES` can mark a model instead of pricing it: `model=ceiling` counts it at the
+  highest known rate (startup is allowed, nothing is logged), and `model=free` counts its tokens
+  as free, for a server of your own that ratingguard can't tell is on your network.
+- OpenAI web searches are now counted at $0.01 each, like Anthropic's. Before, they were free in
+  the budgets.
+- `/budget` lists every model that ran today with its calls, tokens and USD. Free local models
+  and models counted at the highest known rate are marked; before, a local model's use didn't
+  show at all.
+- README: new [How spend is counted](README.md#how-spend-is-counted) section.
+
 ## 0.6.0 (2026-12-07)
 
 - New shadow mode (#33): set `SHADOW_DEEP_MODEL` and/or `SHADOW_LIGHT_MODEL` (and optionally
