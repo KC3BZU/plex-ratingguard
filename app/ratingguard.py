@@ -236,7 +236,8 @@ def startup_roles():
     if missing:
         sys.exit(f"ratingguard: no price for {', '.join(missing)}, so the daily budgets can't "
                  'be enforced. Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per '
-                 'million input/output tokens).')
+                 'million input/output tokens), or "model=ceiling" to count it at the highest '
+                 'known rate.')
     problems = llm.check_tools(roles, {r: m for r, (_, m) in models.items()})
     if problems:
         sys.exit('ratingguard: ' + '; '.join(problems))
@@ -1121,9 +1122,10 @@ class Guard:
         lines = [f"Budget for {b['day']} (resets at midnight):",
                  line('Checks', b['checks_spent'], b['checks_budget'], b['checks_topup']),
                  line('Chat', b['chat_spent'], b['chat_budget'], b['chat_topup'])]
-        if b['by_model']:
+        if b['models']:
             lines.append('By model: ' + ', '.join(
-                f'{m} ${usd:.3f}' for m, usd in sorted(b['by_model'].items(), key=lambda kv: -kv[1])))
+                model_line(m, t) for m, t in sorted(b['models'].items(),
+                                                    key=lambda kv: (-kv[1]['usd'], kv[0]))))
         if self.backfilling and self.checker.extra_budget:
             lines.append(f'First-pass allowance on top: ${self.checker.extra_budget:.2f}')
         lines.append('Kid-visible items waiting because the budget is spent: '
@@ -1438,6 +1440,20 @@ class Guard:
         for target in (self.listen, self.sweeper) + ((self.telegram_loop,) if self.tg else ()):
             threading.Thread(target=target, daemon=True, name=target.__name__).start()
         self.worker()
+
+
+def model_line(model, t):
+    """One model's share of today's spend for /budget: free and ceiling-priced use is shown
+    too, so a local model's work or a guessed price is never invisible."""
+    tokens = t['tokens']
+    size = f'{tokens / 1e6:.1f}M' if tokens >= 1e6 else f'{tokens / 1e3:.0f}k' if tokens >= 1e3 \
+        else str(tokens)
+    n = t['attempts']
+    calls = f"{n} call{'s' if n != 1 else ''}, {size} tokens"
+    if t['priced'] == 'free' and not t['usd']:
+        return f'{model} free ({calls})'
+    note = ', at the highest known rate' if t['priced'] == 'ceiling' else ''
+    return f"{model} ${t['usd']:.3f} ({calls}{note})"
 
 
 def ago(seconds):

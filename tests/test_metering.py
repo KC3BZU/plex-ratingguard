@@ -56,7 +56,8 @@ def test_model_prices_setting():
     assert pricing.Prices(spec='claude-opus-5-5=1/1').rates['claude-opus-5-5'].input == 1
 
 
-@pytest.mark.parametrize('bad', ['nomodel', 'm=1', 'm=a/b', 'm=1/2/3/4/5', '=1/2', 'm=-1/2'])
+@pytest.mark.parametrize('bad', ['nomodel', 'm=1', 'm=a/b', 'm=1/2/3/4/5', '=1/2', 'm=-1/2',
+                                 '=ceiling', 'm=cheap'])
 def test_bad_model_prices_are_refused(bad):
     with pytest.raises(ValueError, match='MODEL_PRICES'):
         pricing.parse(bad)
@@ -76,6 +77,34 @@ def test_free_provider():
     p = pricing.Prices(spec='', free={'ollama'})
     assert p.known('ollama', 'llama-whatever')
     assert p.cost(usage('llama-whatever', 'ollama', input_tokens=10**9)) == (0.0, 'free')
+
+
+def test_models_marked_ceiling_or_free():
+    """MODEL_PRICES can mark a model as knowingly unpriced (counted at the highest known rate,
+    with no warning) or free (a server of your own the bot can't tell is local)."""
+    p = pricing.Prices(spec='odd-model=ceiling, lan-model=FREE, my-model=1/2')
+    assert p.known('openai', 'odd-model') and p.known('openai-compatible', 'lan-model')
+    assert p.rate('odd-model') is None and p.rate('my-model') == pricing.Rate(1, 2)
+    assert p.ceiling().input == 10.0     # the keywords never become the ceiling
+    u = usage('odd-model', 'openai', input_tokens=1_000_000)
+    assert p.cost(u) == (pytest.approx(p.ceiling().input), 'ceiling')
+    assert p.cost(usage('lan-model', 'openai-compatible', input_tokens=10**9)) == (0.0, 'free')
+    # a model marked free on a hosted provider still pays for that provider's searches
+    assert p.cost(usage('lan-model', 'openai', searches=2)) == (pytest.approx(0.02), 'free')
+    # marking a built-in model overrides its rate
+    assert pricing.Prices(spec='claude-opus-5-5=ceiling').rate('claude-opus-5-5') is None
+
+
+def test_marked_ceiling_logs_no_warning(caplog):
+    p = pricing.Prices(spec='odd-model=ceiling')
+    p.cost(usage('odd-model', input_tokens=10))
+    assert 'no price' not in caplog.text
+
+
+def test_search_prices_per_provider():
+    p = pricing.Prices(spec='gpt-x=1/8')
+    assert p.cost(usage('gpt-x', 'openai', searches=3))[0] == pytest.approx(0.03)
+    assert p.cost(usage('claude-opus-5-5', 'bedrock', searches=3))[0] == 0.0  # no search there
 
 
 # ---------------------------------------------------------------- the ledger
@@ -150,6 +179,44 @@ def test_retries_are_all_metered(llm, env):
     assert ch.ledger.spent == pytest.approx(3 * (100 * 4 + 20 * 20) / 1e6)
 
 
+def test_free_and_ceiling_use_is_tallied_per_model(llm, env):
+    """/budget shows every model that ran today: free models with their token counts, and
+    ceiling-priced ones flagged; the figures survive a restart."""
+    prices = pricing.Prices(spec='odd-model=ceiling', free={'ollama'})
+    led = llm.Ledger(str(env), prices)
+    led.add('qwen3:8b', 'light', 'Film', turn(usage('qwen3:8b', 'ollama', input_tokens=40_000,
+                                                    output_tokens=2_000)))
+    led.add('qwen3:8b', 'light', 'Show', turn(usage('qwen3:8b', 'ollama', input_tokens=1_000)))
+    led.add('odd-model', 'deep', 'Film', turn(usage('odd-model', 'openai', input_tokens=1_000)))
+    snap = led.snapshot()
+    assert snap['checks_spent'] == pytest.approx(0.01)       # 1,000 tokens at $10/M
+    assert snap['by_model'] == {'odd-model': pytest.approx(0.01)}
+    m = snap['models']
+    assert m['qwen3:8b'] == {'provider': 'ollama', 'attempts': 2, 'tokens': 43_000, 'usd': 0.0,
+                             'priced': 'free'}
+    assert m['odd-model']['priced'] == 'ceiling'
+    again = llm.Ledger(str(env), prices).snapshot()['models']
+    assert again.keys() == m.keys()
+    for k in m:
+        assert {**again[k], 'usd': pytest.approx(m[k]['usd'])} == m[k]
+
+
+def test_budget_shows_free_and_ceiling_models(env, monkeypatch):
+    monkeypatch.setenv('MODEL_PRICES', 'odd-model=ceiling')
+    rg = load('ratingguard')
+    g = rg.Guard()
+    led = g.checker.ledger
+    led.prices.free.add('ollama')
+    led.add('qwen3:8b', 'light', 'Film', turn(usage('qwen3:8b', 'ollama', input_tokens=41_500)))
+    led.add('odd-model', 'deep', 'Film', turn(usage('odd-model', 'openai', input_tokens=1_000)))
+    led.add('claude-haiku-4-5', 'light', 'Film',
+            turn(usage('claude-haiku-4-5', input_tokens=200_000)))
+    text, _ = g.budget_text()
+    assert ('By model: claude-haiku-4-5 $0.200 (1 call, 200k tokens), '
+            'odd-model $0.010 (1 call, 1k tokens, at the highest known rate), '
+            'qwen3:8b free (1 call, 42k tokens)') in text
+
+
 # ---------------------------------------------------------------- startup
 
 def test_unpriced_configured_model_refuses_to_start(env, monkeypatch):
@@ -158,6 +225,13 @@ def test_unpriced_configured_model_refuses_to_start(env, monkeypatch):
     with pytest.raises(SystemExit, match='no price for some-new-model'):
         rg.Guard()
     monkeypatch.setenv('MODEL_PRICES', 'some-new-model=3/15')
+    rg = load('ratingguard')
+    rg.Guard()
+
+
+def test_model_marked_ceiling_may_start(env, monkeypatch):
+    monkeypatch.setenv('DEEP_MODEL', 'some-new-model')
+    monkeypatch.setenv('MODEL_PRICES', 'some-new-model=ceiling')
     rg = load('ratingguard')
     rg.Guard()
 
