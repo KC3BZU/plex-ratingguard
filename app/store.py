@@ -23,6 +23,13 @@ create table if not exists shadow (
   id integer primary key autoincrement, ts real, candidate text, rk text, title text,
   t_verdict text, t_gate text, t_target text, t_reason text, t_usd real,
   s_verdict text, s_gate text, s_target text, s_reason text, s_usd real);
+create table if not exists checks (
+  id integer primary key autoincrement, ts real, rk text, rks text, title text, type text,
+  plex_rating text, subject text, policy text,
+  light_provider text, light_model text, light text, light_ms integer,
+  deep_provider text, deep_model text, deep text, deep_ms integer,
+  verdict text, gate text, target text, usd real);
+create index if not exists checks_rk on checks(rk);
 create table if not exists proposals (
   id integer primary key autoincrement, rk text, title text, old_rating text, new_rating text,
   note text, state text, ts real, chat_id integer, message_id integer, decided_by text,
@@ -120,6 +127,19 @@ class Store:
         Allow original): the trusted model's hold was overruled."""
         return self.one("select 1 from hold_items i join holds h on h.id=i.hold_id "
                         "where i.rk=? and h.ts>=? and h.state='allowed'", rk, ts - 5) is not None
+
+    # ---- checks: exactly what the screening models were shown and answered, per title, so a
+    # model can later be tested on this household's own history (each row's rk joins holds)
+    def add_check(self, **cols):
+        cols.setdefault('ts', time.time())
+        for k in ('rks', 'subject', 'light', 'deep'):
+            if k in cols and not isinstance(cols[k], (str, type(None))):
+                cols[k] = json.dumps(cols[k], ensure_ascii=False, sort_keys=True)
+        names = ', '.join(cols)
+        self.q(f'insert into checks({names}) values({", ".join("?" * len(cols))})', *cols.values())
+
+    def checks(self, since=0.0):
+        return self.q('select * from checks where ts>=? order by ts', since)
 
     # ---- holds
     def add_hold(self, title, gate, reason, target, originals, state):

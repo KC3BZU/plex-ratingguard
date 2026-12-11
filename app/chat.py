@@ -127,6 +127,7 @@ class Chat:
                 self.convs.pop(chat_id, None)
                 return self.g.chat_budget_spent(chat_id)
             self._typing(chat_id)
+            t0 = time.monotonic()
             try:
                 turn = provider.turn(
                     model=CHAT_MODEL, max_tokens=8000, system=system, tools=TOOLS, messages=msgs,
@@ -136,7 +137,8 @@ class Chat:
                 self.convs.pop(chat_id, None)
                 return self._say(chat_id, f"I couldn't reach the model just now ({e.type_name}). "
                                           'Try again in a minute.')
-            usd = ledger.add(CHAT_MODEL, 'chat', None, turn, request=request)
+            usd = ledger.add(CHAT_MODEL, 'chat', None, turn, request=request,
+                             ms=round((time.monotonic() - t0) * 1000))
             log.info('chat step stop=%s ($%.4f)', turn.finish, usd)
             if turn.finish == 'refusal':
                 self.convs.pop(chat_id, None)

@@ -3,6 +3,15 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
+## Unreleased
+
+- Each screened title now leaves a record in `ratingguard.db` (`checks` table): the exact
+  input the quick and deep checks were shown, the provider and model per check, their
+  answers, the decision, how long each check took and what it cost. It's the groundwork for
+  testing a new model on your own library's history instead of waiting out a shadow period.
+  Recording never changes or delays screening.
+- `usage.jsonl` records now carry `ms`, how long each model request took (screening and chat).
+
 ## 0.7.0 (2026-12-08)
 
 Finishes usage and cost metering across providers (#15).

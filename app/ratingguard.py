@@ -635,7 +635,7 @@ class Guard:
         sub = self.subject(members, show)
         name = sub['title']
         sc = getattr(self, 'shadow', None)
-        rec = shadow.Recording(self.checker) if sc else self.checker
+        rec = llm.Recording(self.checker)
         spent = spent_so_far(self.checker)
         try:
             d = screen(rec, items[0], sub)
@@ -648,6 +648,7 @@ class Guard:
             return
         cost = max(0.0, spent_so_far(self.checker) - spent)
         as_seen = dict(items[0])   # the shadow judges the title as the trusted model saw it
+        self.record_check(items, sub, d, cost, rec)
         if d.verdict == 'hold':
             settled = self.hold(items, d.target, d.reason, d.gate)
         else:
@@ -662,6 +663,28 @@ class Guard:
             # After the real decision has acted: the candidate never delays or changes it.
             shadow.run(self.store, sc, screen, as_seen, sub, d, cost, rec.answers, name)
             self.shadow_over()
+
+    def record_check(self, items, sub, d, cost, rec):
+        """Keep what the models were shown and answered for this title (store.checks). It only
+        records: a failure here is logged and never touches screening."""
+        try:
+            roles = getattr(self.checker, 'roles', {})
+            cols = {}
+            for gate in ('light', 'deep'):
+                if gate in rec.answers:
+                    p = roles.get(gate)
+                    model = getattr(self.checker, 'model', None)
+                    cols.update({f'{gate}_provider': getattr(p, 'name', None),
+                                 f'{gate}_model': model(gate) if model else None,
+                                 gate: rec.answers[gate], f'{gate}_ms': rec.ms.get(gate)})
+            it = items[0]
+            self.store.add_check(rk=it['ratingKey'], rks=[i['ratingKey'] for i in items],
+                                 title=sub.get('title'), type=it.get('type'),
+                                 plex_rating=it.get('contentRating'), subject=sub, policy=POLICY,
+                                 verdict=d.verdict, gate=d.gate, target=d.target,
+                                 usd=round(cost, 5), **cols)
+        except Exception:
+            log.exception('could not record the check for %s', sub.get('title'))
 
     def done(self, items, coverage='full'):
         for i in items:
