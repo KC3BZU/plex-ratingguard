@@ -63,18 +63,8 @@ def pairs(checker):
             if m]
 
 
-class Recording:
-    """Wraps the trusted Checker for one title, keeping its answers for the shadow."""
-    def __init__(self, checker):
-        self.c, self.answers = checker, {}
-
-    def light(self, sub):
-        self.answers['light'] = v = self.c.light(sub)
-        return v
-
-    def deep(self, sub):
-        self.answers['deep'] = v = self.c.deep(sub)
-        return v
+# The trusted Checker's answers for one title; kept for the shadow (see llm.Recording).
+Recording = llm.Recording
 
 
 class Candidate:

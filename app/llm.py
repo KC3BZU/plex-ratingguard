@@ -217,14 +217,16 @@ class Ledger:
         self.remaining()
         return self.spent
 
-    def add(self, model, gate, subject, usage, request=None):
+    def add(self, model, gate, subject, usage, request=None, ms=None):
         """Record what one model call cost; returns the USD. model: the model that was asked
         for. usage: a providers.Turn (every attempt it reports is recorded, each at the rate
         of the model that ran it) or a single usage object. subject: the title a screening
-        gate checked. Ignored for gate 'chat', whose records carry only the opaque request id."""
+        gate checked. Ignored for gate 'chat', whose records carry only the opaque request id.
+        ms: how long the request took, wall clock; it goes on its last attempt's record (the
+        one that answered), and covers any fallback attempts before it."""
         attempts = getattr(usage, 'attempts', None) or [_attempt(model, usage)]
         total, recs = 0.0, []
-        for a in attempts:
+        for n, a in enumerate(attempts, 1):
             usd, how = self.prices.cost(a)
             total += usd
             rec = {'gate': gate, 'provider': a.provider, 'model': a.model}
@@ -238,6 +240,8 @@ class Ledger:
                        **{k: getattr(a, k) for k in TOKEN_FIELDS})
             if how != 'rate':
                 rec['priced'] = how
+            if ms is not None and n == len(attempts):
+                rec['ms'] = int(ms)
             recs.append((usd, rec))
         with self.lock:
             self._rollover()
@@ -249,6 +253,11 @@ class Ledger:
                     self._tally({**rec, 'usd': usd})
                     f.write(json.dumps({'ts': time.time(), 'day': self.today, **rec}) + '\n')
         return total
+
+
+def _ms(t0):
+    """Milliseconds since t0 (a time.monotonic() reading)."""
+    return round((time.monotonic() - t0) * 1000)
 
 
 TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens',
@@ -477,6 +486,7 @@ class Checker:
         """Gate 1. subject: dict (JSON-able). Returns the parsed verdict dict."""
         self._budget()
         name = subject.get('title', '?')
+        t0 = time.monotonic()
         try:
             turn = self.roles['light'].turn(
                 model=self.model('light'), max_tokens=4000, system=LIGHT_SYSTEM,
@@ -485,7 +495,7 @@ class Checker:
         except providers.ProviderError as e:
             raise self._api_error('gate 1', e, self.roles['light']) from None
         self.auth_error = None
-        usd = self.ledger.add(self.model('light'), 'light', name, turn)
+        usd = self.ledger.add(self.model('light'), 'light', name, turn, ms=_ms(t0))
         if turn.finish == 'refusal':
             raise Unavailable('gate 1 refused')
         if turn.finish == 'max_tokens':
@@ -507,6 +517,7 @@ class Checker:
                   if SEARCH_DOMAINS and DEEP_SEARCH and p.caps.search_domains else None)
         messages = [{'role': 'user', 'text': json.dumps(subject, ensure_ascii=False)}]
         for _ in range(6):
+            t0 = time.monotonic()
             try:
                 turn = p.turn(
                     model=self.model('deep'), max_tokens=16000, system=DEEP_SYSTEM, tools=[VERDICT_TOOL],
@@ -514,7 +525,7 @@ class Checker:
             except providers.ProviderError as e:
                 raise self._api_error('gate 2', e, p) from None
             self.auth_error = None
-            usd = self.ledger.add(self.model('deep'), 'deep', name, turn)
+            usd = self.ledger.add(self.model('deep'), 'deep', name, turn, ms=_ms(t0))
             log.info('gate2 %s stop=%s ($%.4f)', name, turn.finish, usd)
             if turn.finish == 'refusal':
                 raise Unavailable('gate 2 refused')
@@ -529,3 +540,24 @@ class Checker:
             messages.append({'role': 'user', 'text': 'Please finish by calling submit_verdict now.'})
             self._budget()
         raise Unavailable('gate 2 gave no verdict')
+
+
+class Recording:
+    """Wraps a Checker for one title and keeps what each gate answered and how long it took
+    (ms, retries and model steps included), for the checks record and for shadow mode."""
+    def __init__(self, checker):
+        self.c, self.answers, self.ms = checker, {}, {}
+
+    def _gate(self, gate, sub):
+        t0 = time.monotonic()
+        try:
+            self.answers[gate] = v = getattr(self.c, gate)(sub)
+            return v
+        finally:
+            self.ms[gate] = _ms(t0)
+
+    def light(self, sub):
+        return self._gate('light', sub)
+
+    def deep(self, sub):
+        return self._gate('deep', sub)

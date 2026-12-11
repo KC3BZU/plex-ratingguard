@@ -557,10 +557,14 @@ Everything is in the `/data` volume:
   (`light`, `deep` or `chat`), provider, the model that ran (`requested` names the configured
   model when a fallback model ran instead), token counts, searches and estimated cost. Automatic checks also
   record the title they checked. A `/budget` top-up is a `topup` line with the budget and
-  amount (not spend). Chat records hold only a random request id, never what you
-  wrote. Lines older than `USAGE_KEEP_DAYS` (default 90) are removed at startup and at
+  amount (not spend). Each request's record also has `ms`, how long it took. Chat records
+  hold only a random request id, never what you wrote. Lines older than `USAGE_KEEP_DAYS` (default 90) are removed at startup and at
   midnight.
-- `ratingguard.db`: titles seen, holds and proposed changes. Chat conversations are kept in
+- `ratingguard.db`: titles seen, holds and proposed changes, and a record of each screened
+  title: exactly what the quick and deep checks were shown (Plex metadata only), which
+  provider and model answered, what they answered, how long each check took and what it cost.
+  With your holds and Allow/Keep taps beside it, this is the history a new model can later be
+  tested on. It holds no chat text and is kept until you delete it. Chat conversations are kept in
   memory only and are dropped after `CHAT_IDLE_MINUTES` or a restart.
 
 ## Notes
