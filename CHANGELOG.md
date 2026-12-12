@@ -3,7 +3,10 @@
 All notable changes to ratingguard. Versions follow [semantic versioning](https://semver.org);
 each release is a `vX.Y.Z` tag with images on GHCR and Docker Hub.
 
-## Unreleased
+## 0.8.0 (2026-12-12)
+
+Records each screening check, so a new model can later be tested on your own history.
+No settings change; the new table is created at startup.
 
 - Each screened title now leaves a record in `ratingguard.db` (`checks` table): the exact
   input the quick and deep checks were shown, the provider and model per check, their
