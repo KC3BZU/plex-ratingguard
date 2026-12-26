@@ -29,6 +29,20 @@ ratingguard is a small container that does two jobs:
   library in plain language ("which of our PG movies would suit a 5 year old?"). Nothing
   changes until you tap a button.
 
+## At a glance
+
+| | |
+|---|---|
+| **What it is** | Self-hosted Plex parental-control helper: a Docker container that re-checks content ratings with rules and Claude, and holds wrong ones off kid profiles |
+| **Image** | `ghcr.io/kc3bzu/plex-ratingguard` (also `kc3bzu/plex-ratingguard` on Docker Hub), amd64 and arm64 |
+| **Needs** | Plex Media Server and a Plex token; an Anthropic API key, or Amazon Bedrock, OpenAI, Ollama or another OpenAI-compatible server. Telegram, Sonarr and Radarr are optional |
+| **What it can change** | Plex metadata only: a stricter content rating, a lock and a label. It never restarts Plex, rescans a library or interrupts playback |
+| **Who decides** | Automatic checks only ever tighten a rating. Loosening one needs a person's tap in Telegram or an edit in Plex |
+| **Safe start** | `REPORT_ONLY=1` is the default: it reports findings and changes nothing |
+| **Cost** | Estimated and capped per day: $0.50 for checks, $1.00 for chat by default |
+| **Supply chain** | Every runtime package pinned with hashes, base image and GitHub Actions pinned by digest, images built in CI with SBOM and provenance attestations, runs as a non-root user |
+| **Start here** | [Usage](#usage) for a compose file, [Configuration](#configuration) for every setting, [SECURITY.md](SECURITY.md) to report a problem |
+
 ## Automatic screening
 
 ratingguard listens to Plex's live event stream and checks each new or refreshed movie, show
