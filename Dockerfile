@@ -1,5 +1,5 @@
 # Base image pinned by multi-arch index digest (amd64 + arm64); Dependabot keeps it current.
-FROM python:3.15.2-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 LABEL org.opencontainers.image.title="ratingguard" \
       org.opencontainers.image.description="Screens Plex age ratings after each add or refresh and pulls wrong ones off kid profiles" \
       org.opencontainers.image.licenses="MIT"
